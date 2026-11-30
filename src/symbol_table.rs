@@ -437,7 +437,8 @@ impl SymbolIndex {
         }
         let mask = self.slots.len() - 1;
         let tag = key.tag();
-        let mut index = (key.hash >> self.shift) as usize;
+        // Masked so that indexing needs no bounds check; the shift alone keeps it in range.
+        let mut index = (key.hash >> self.shift) as usize & mask;
         loop {
             let slot = self.slots[index];
             if slot == 0 {
@@ -491,7 +492,9 @@ impl SymbolIndex {
     #[inline]
     fn first_empty_slot(slots: &[u64], shift: u32, hash: u64) -> usize {
         let mask = slots.len() - 1;
-        let mut index = (hash >> shift) as usize;
+        // The shift alone keeps the index in range. The mask lets the compiler drop the bounds
+        // check where it can prove `slots` is non-empty, as in `grow`.
+        let mut index = (hash >> shift) as usize & mask;
         while slots[index] != 0 {
             index = (index + 1) & mask;
         }
@@ -690,11 +693,30 @@ impl WriterSymbolTable {
     /// The Ion spec requires the lowest SID when more than one maps to the same text. This table
     /// assigns at most one SID to any text: a new SID only to text that neither `ids_by_text` nor
     /// the system symbols hold. So the only matching SID is the lowest.
+    #[inline]
     pub(crate) fn get_or_add(&mut self, text: impl AsRef<str>) -> IonResult<SymbolId> {
         let text = text.as_ref();
+        // Text of at most `TextKey::MAX_WORDS_LEN` bytes always has `TextKey` words (see
+        // `TextKey`), which cover every byte, so it is found by comparing them and needs no text
+        // comparison. Keeping this common case short, with the hashing and comparison of longer
+        // text out of line, measured faster.
+        if text.len() <= TextKey::MAX_WORDS_LEN {
+            let key = TextKey::new(text, &self.text_key_seed);
+            debug_assert!(key.words.is_some());
+            // Text this table already holds, including system text looked up before, is found
+            // here. An index with no allocation holds nothing, so this needs no capacity test.
+            if let Some(sid) = self.ids_by_text.find(&key, |_| false) {
+                return Ok(sid);
+            }
+            return self.add(text, key);
+        }
+        self.get_or_add_long_text(text)
+    }
+
+    /// [`get_or_add`](Self::get_or_add) for text too long to have `TextKey` words.
+    #[inline(never)]
+    fn get_or_add_long_text(&mut self, text: &str) -> IonResult<SymbolId> {
         let key = TextKey::new(text, &self.text_key_seed);
-        // Text this table already holds, including system text looked up before, is found here.
-        // An index with no allocation holds nothing, so this needs no capacity test.
         let texts = &self.texts;
         if let Some(sid) = self
             .ids_by_text
