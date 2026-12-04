@@ -660,8 +660,6 @@ impl Timestamp {
         // Pack directly without validation — the source timestamp was already
         // valid, and UTC conversion can produce year 0 (e.g., 0001-01-01T00:30+01:00
         // → 0000-12-31T23:30 UTC). This is fine for comparison purposes.
-        // TODO(#1033, #1034): to_utc should set offset to 0 (+00:00), not unknown.
-        // Keeping unknown offset to match prior behavior for now.
         let packed = Self::pack_masked(
             self.precision(),
             uy,
@@ -670,7 +668,7 @@ impl Timestamp {
             uh,
             umi,
             self.second() as u8,
-            OFFSET_UNKNOWN_SENTINEL,
+            OFFSET_BIAS as u16,
             self.subsecond_digit_count(),
         );
         Timestamp {
@@ -2238,6 +2236,8 @@ mod timestamp_tests {
         assert_eq!(london.hour(), 4);
         assert_eq!(london.minute(), 59);
         assert_eq!(london.second(), 0);
+        assert_eq!(london.offset(), Some(0));
+        assert_eq!(london.to_string(), "2023-01-01T04:59:00+00:00");
         Ok(())
     }
 
