@@ -381,6 +381,16 @@ impl Struct {
         StructBuilder::with_initial_fields(&self.fields.slots)
     }
 
+    /// Returns a struct holding `slots` in order, with no auxiliary indexes built yet.
+    fn from_slots(slots: Box<[(Symbol, Element)]>) -> Self {
+        Self {
+            fields: Fields {
+                slots,
+                aux: OnceLock::new(),
+            },
+        }
+    }
+
     /// Returns an iterator over the field name/value pairs in this Struct.
     #[allow(clippy::map_identity)]
     // ^-- This is a temporary workaround for a bug in Clippy that should be fixed in the next release.
@@ -474,11 +484,14 @@ where
             .into_iter()
             .map(|(name, value)| (name.into(), value.into()))
             .collect();
-        let fields = Fields {
-            slots,
-            aux: OnceLock::new(),
-        };
-        Self { fields }
+        Self::from_slots(slots)
+    }
+}
+
+/// Takes ownership of `fields` without cloning any name or value. Repeated field names are kept.
+impl From<Vec<(Symbol, Element)>> for Struct {
+    fn from(fields: Vec<(Symbol, Element)>) -> Self {
+        Self::from_slots(fields.into_boxed_slice())
     }
 }
 
