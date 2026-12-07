@@ -764,6 +764,7 @@ impl ion_rs::Symbol
 pub fn ion_rs::Symbol::expect_text(&self) -> ion_rs::IonResult<&str>
 pub fn ion_rs::Symbol::owned<I: core::convert::Into<alloc::string::String>>(I) -> ion_rs::Symbol
 pub fn ion_rs::Symbol::shared(alloc::sync::Arc<str>) -> ion_rs::Symbol
+pub fn ion_rs::Symbol::shared_text(&str) -> ion_rs::Symbol
 pub const fn ion_rs::Symbol::static_text(&'static str) -> ion_rs::Symbol
 pub fn ion_rs::Symbol::text(&self) -> core::option::Option<&str>
 pub fn ion_rs::Symbol::unknown_text() -> ion_rs::Symbol
@@ -775,6 +776,8 @@ impl core::cmp::PartialEq<ion_rs::Symbol> for alloc::string::String
 pub fn alloc::string::String::eq(&self, &ion_rs::Symbol) -> bool
 impl core::convert::From<&alloc::string::String> for ion_rs::Symbol
 pub fn ion_rs::Symbol::from(&alloc::string::String) -> Self
+impl core::convert::From<&alloc::sync::Arc<str>> for ion_rs::Symbol
+pub fn ion_rs::Symbol::from(&alloc::sync::Arc<str>) -> Self
 impl core::convert::From<&str> for ion_rs::Symbol
 pub fn ion_rs::Symbol::from(&str) -> Self
 impl core::convert::From<alloc::string::String> for ion_rs::Symbol
