@@ -1,6 +1,6 @@
 use crate::raw_symbol_ref::{AsRawSymbolRef, RawSymbolRef};
 use crate::result::IonFailure;
-use crate::{IonResult, Str, Symbol};
+use crate::{IonResult, Symbol};
 use std::borrow::Borrow;
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
@@ -37,7 +37,7 @@ impl<'a> SymbolRef<'a> {
     pub fn to_owned(self) -> Symbol {
         match self.text {
             None => Symbol::unknown_text(),
-            Some(text) => Symbol::owned(Str::from(text)),
+            Some(text) => Symbol::from(text),
         }
     }
 

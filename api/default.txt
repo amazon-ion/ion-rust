@@ -764,6 +764,7 @@ impl ion_rs::Symbol
 pub fn ion_rs::Symbol::expect_text(&self) -> ion_rs::IonResult<&str>
 pub fn ion_rs::Symbol::owned<I: core::convert::Into<alloc::string::String>>(I) -> ion_rs::Symbol
 pub fn ion_rs::Symbol::shared(alloc::sync::Arc<str>) -> ion_rs::Symbol
+pub fn ion_rs::Symbol::shared_text(&str) -> ion_rs::Symbol
 pub const fn ion_rs::Symbol::static_text(&'static str) -> ion_rs::Symbol
 pub fn ion_rs::Symbol::text(&self) -> core::option::Option<&str>
 pub fn ion_rs::Symbol::unknown_text() -> ion_rs::Symbol
