@@ -1,16 +1,36 @@
 use crate::raw_symbol_ref::{AsRawSymbolRef, RawSymbolRef};
 use crate::result::IonFailure;
+use crate::types::symbol::SymbolText;
 use crate::{IonResult, Symbol};
 use std::borrow::Borrow;
+use std::cmp::Ordering;
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
 
 /// A reference to a fully resolved symbol. Like `Symbol` (a fully resolved symbol with a
 /// static lifetime), a `SymbolRef` may have known or undefined text (i.e. `$0`).
-#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct SymbolRef<'a> {
-    text: Option<&'a str>,
+    repr: SymbolRefRepr<'a>,
 }
+
+#[derive(Clone, Copy)]
+enum SymbolRefRepr<'a> {
+    /// Text that no `Symbol` owns, such as symbol text in a text Ion stream.
+    Text(&'a str),
+    /// A `Symbol`, such as a symbol table entry. `to_owned` clones it, so text held in an `Arc`
+    /// is shared instead of copied.
+    Symbol(&'a Symbol),
+}
+
+/// The `Symbol` that `SymbolRef::with_unknown_text` refers to.
+static UNKNOWN_TEXT: Symbol = Symbol {
+    text: SymbolText::Unknown,
+};
+
+// `SymbolRef` is passed by value on reader and writer hot paths. Representing `$0` as a reference
+// to `UNKNOWN_TEXT` instead of a third variant keeps it the size of a `&str`.
+const _: () = assert!(size_of::<SymbolRef<'static>>() == size_of::<&str>());
 
 impl Debug for SymbolRef<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -21,23 +41,30 @@ impl Debug for SymbolRef<'_> {
 impl<'a> SymbolRef<'a> {
     /// If this symbol has known text, returns `Some(&str)`. Otherwise, returns `None`.
     pub fn text(&self) -> Option<&'a str> {
-        self.text
+        match self.repr {
+            SymbolRefRepr::Text(text) => Some(text),
+            SymbolRefRepr::Symbol(symbol) => symbol.text(),
+        }
     }
 
     /// Constructs a `SymbolRef` with unknown text.
     pub fn with_unknown_text() -> Self {
-        SymbolRef { text: None }
+        SymbolRef {
+            repr: SymbolRefRepr::Symbol(&UNKNOWN_TEXT),
+        }
     }
 
     /// Constructs a `SymbolRef` with the specified text.
     pub fn with_text(text: &'a str) -> SymbolRef<'a> {
-        SymbolRef { text: Some(text) }
+        SymbolRef {
+            repr: SymbolRefRepr::Text(text),
+        }
     }
 
     pub fn to_owned(self) -> Symbol {
-        match self.text {
-            None => Symbol::unknown_text(),
-            Some(text) => Symbol::from(text),
+        match self.repr {
+            SymbolRefRepr::Text(text) => Symbol::from(text),
+            SymbolRefRepr::Symbol(symbol) => symbol.clone(),
         }
     }
 
@@ -46,6 +73,27 @@ impl<'a> SymbolRef<'a> {
             Some(text) => Ok(text),
             None => IonResult::decoding_error("symbol has unknown text"),
         }
+    }
+}
+
+// Equality, ordering, and hashing depend only on the text, not on whether a `Symbol` backs it.
+impl PartialEq for SymbolRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.text() == other.text()
+    }
+}
+
+impl Eq for SymbolRef<'_> {}
+
+impl PartialOrd for SymbolRef<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SymbolRef<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.text().cmp(&other.text())
     }
 }
 
@@ -68,9 +116,7 @@ pub trait AsSymbolRef {
 // All text types can be viewed as a `SymbolRef`.
 impl<A: AsRef<str>> AsSymbolRef for A {
     fn as_symbol_ref(&self) -> SymbolRef<'_> {
-        SymbolRef {
-            text: Some(self.as_ref()),
-        }
+        SymbolRef::with_text(self.as_ref())
     }
 }
 
@@ -85,14 +131,14 @@ impl Hash for SymbolRef<'_> {
 
 impl<'a> From<&'a str> for SymbolRef<'a> {
     fn from(text: &'a str) -> Self {
-        Self { text: Some(text) }
+        SymbolRef::with_text(text)
     }
 }
 
 impl<'a> From<&'a Symbol> for SymbolRef<'a> {
     fn from(symbol: &'a Symbol) -> Self {
-        Self {
-            text: symbol.text(),
+        SymbolRef {
+            repr: SymbolRefRepr::Symbol(symbol),
         }
     }
 }
@@ -110,23 +156,19 @@ impl Borrow<str> for SymbolRef<'_> {
 // trait definitions, this cannot be achieved with `AsRef` or `Borrow`.
 impl AsSymbolRef for Symbol {
     fn as_symbol_ref(&self) -> SymbolRef<'_> {
-        self.text()
-            .map(SymbolRef::with_text)
-            .unwrap_or_else(SymbolRef::with_unknown_text)
+        SymbolRef::from(self)
     }
 }
 
 impl AsSymbolRef for &Symbol {
     fn as_symbol_ref(&self) -> SymbolRef<'_> {
-        self.text()
-            .map(SymbolRef::with_text)
-            .unwrap_or_else(SymbolRef::with_unknown_text)
+        SymbolRef::from(*self)
     }
 }
 
 impl AsRawSymbolRef for SymbolRef<'_> {
     fn as_raw_symbol_ref(&self) -> RawSymbolRef<'_> {
-        match &self.text {
+        match self.text() {
             None => RawSymbolRef::SymbolId(0),
             Some(text) => RawSymbolRef::Text(text),
         }
@@ -136,6 +178,8 @@ impl AsRawSymbolRef for SymbolRef<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
+    use std::sync::Arc;
 
     #[test]
     fn symbol_ref_with_text() {
@@ -167,5 +211,83 @@ mod tests {
         let symbol = Symbol::unknown_text();
         let symbol_ref: SymbolRef<'_> = symbol.as_symbol_ref();
         assert_eq!(None, symbol_ref.text());
+    }
+
+    /// A `SymbolRef` built from a `Symbol` converts back to a `Symbol` with the same storage.
+    #[rstest]
+    #[case::shared(Symbol::shared(Arc::from("foo")))]
+    #[case::owned(Symbol::owned("longer than the inline capacity"))]
+    #[case::inline(Symbol::owned("short"))]
+    #[case::static_text(Symbol::static_text("static"))]
+    #[case::unknown(Symbol::unknown_text())]
+    fn to_owned_keeps_the_storage_kind(#[case] symbol: Symbol) {
+        let owned = SymbolRef::from(&symbol).to_owned();
+        assert_eq!(owned, symbol);
+        assert_eq!(
+            std::mem::discriminant(&owned.text),
+            std::mem::discriminant(&symbol.text),
+            "expected {symbol:?}, got {owned:?}"
+        );
+    }
+
+    #[test]
+    fn with_unknown_text_to_owned_is_unknown() {
+        assert_eq!(
+            SymbolRef::with_unknown_text().to_owned(),
+            Symbol::unknown_text()
+        );
+    }
+
+    #[test]
+    fn to_owned_shares_the_referenced_symbols_arc() {
+        let symbol = Symbol::shared(Arc::from("foo"));
+        let owned = SymbolRef::from(&symbol).to_owned();
+        match (&symbol.text, &owned.text) {
+            (SymbolText::Shared(original), SymbolText::Shared(copy)) => {
+                assert!(Arc::ptr_eq(original, copy), "expected the same `Arc`")
+            }
+            _ => panic!("expected two Shared symbols, got {symbol:?} and {owned:?}"),
+        }
+    }
+
+    fn hash_of(symbol_ref: SymbolRef<'_>) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        let mut hasher = DefaultHasher::new();
+        symbol_ref.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// A `Symbol`-backed `SymbolRef` compares by text with a `SymbolRef` of either representation.
+    #[rstest]
+    #[case::same_text(Symbol::shared(Arc::from("foo")), SymbolRef::with_text("foo"), true)]
+    #[case::different_text(Symbol::shared(Arc::from("foo")), SymbolRef::with_text("bar"), false)]
+    #[case::both_unknown(Symbol::unknown_text(), SymbolRef::with_unknown_text(), true)]
+    #[case::empty_vs_unknown(Symbol::from(""), SymbolRef::with_unknown_text(), false)]
+    #[case::unknown_vs_empty(Symbol::unknown_text(), SymbolRef::with_text(""), false)]
+    fn symbol_backed_ref_compares_by_text(
+        #[case] symbol: Symbol,
+        #[case] other: SymbolRef<'_>,
+        #[case] equal: bool,
+    ) {
+        let symbol_ref = SymbolRef::from(&symbol);
+        assert_eq!(symbol_ref == other, equal, "{symbol_ref:?} == {other:?}");
+        assert_eq!(symbol_ref.cmp(&other) == Ordering::Equal, equal);
+        if equal {
+            assert_eq!(hash_of(symbol_ref), hash_of(other));
+        }
+    }
+
+    #[test]
+    fn orders_by_text_across_representations() {
+        let foo = Symbol::shared(Arc::from("foo"));
+        let mut refs = [
+            SymbolRef::with_text("quux"),
+            SymbolRef::from(&foo),
+            SymbolRef::with_unknown_text(),
+            SymbolRef::with_text("bar"),
+        ];
+        refs.sort();
+        let texts: Vec<_> = refs.iter().map(SymbolRef::text).collect();
+        assert_eq!(texts, vec![None, Some("bar"), Some("foo"), Some("quux")]);
     }
 }
