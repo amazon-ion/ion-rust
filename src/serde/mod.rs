@@ -684,7 +684,6 @@ mod tests {
         let mut bytes = [0u8; 17];
         bytes[16] = 1;
         let coefficient = Int::from_le_signed_bytes(&bytes);
-        #[cfg(feature = "experimental")]
         assert!(!coefficient.is_inline());
         coefficient
     }
