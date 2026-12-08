@@ -620,13 +620,11 @@ impl<'top> LazyRawBinaryValue_1_0<'top> {
 
         let (offset, input) = input.read_var_int()?;
         let is_known_offset = !offset.is_negative_zero();
-        let offset_minutes = i32::try_from(offset.value()).map_err(|_| {
-            IonError::decoding_error("timestamp offset was outside the range of an i32")
-        })?;
+        let offset_minutes = i32::try_from(offset.value())
+            .map_err(|_| IonError::decoding_error("timestamp offset is out of range"))?;
         let (year_var_uint, input) = input.read_var_uint()?;
-        let year = u32::try_from(year_var_uint.value()).map_err(|_| {
-            IonError::decoding_error("timestamp year was too large to fit in a u32")
-        })?;
+        let year = u32::try_from(year_var_uint.value())
+            .map_err(|_| IonError::decoding_error("timestamp year is out of range"))?;
 
         // Year precision
 
@@ -639,9 +637,8 @@ impl<'top> LazyRawBinaryValue_1_0<'top> {
         // Month precision
 
         let (month_var_uint, input) = input.read_var_uint()?;
-        let month = u32::try_from(month_var_uint.value()).map_err(|_| {
-            IonError::decoding_error("timestamp month was too large to fit in a u32")
-        })?;
+        let month = u32::try_from(month_var_uint.value())
+            .map_err(|_| IonError::decoding_error("timestamp month is out of range"))?;
         let builder = builder.with_month(month);
         if input.is_empty() {
             let timestamp = builder.build()?;
@@ -652,7 +649,7 @@ impl<'top> LazyRawBinaryValue_1_0<'top> {
 
         let (day_var_uint, input) = input.read_var_uint()?;
         let day = u32::try_from(day_var_uint.value())
-            .map_err(|_| IonError::decoding_error("timestamp day was too large to fit in a u32"))?;
+            .map_err(|_| IonError::decoding_error("timestamp day is out of range"))?;
         let builder = builder.with_day(day);
         if input.is_empty() {
             let timestamp = builder.build()?;
@@ -662,16 +659,14 @@ impl<'top> LazyRawBinaryValue_1_0<'top> {
         // Hour-and-minute precision
 
         let (hour_var_uint, input) = input.read_var_uint()?;
-        let hour = u32::try_from(hour_var_uint.value()).map_err(|_| {
-            IonError::decoding_error("timestamp hour was too large to fit in a u32")
-        })?;
+        let hour = u32::try_from(hour_var_uint.value())
+            .map_err(|_| IonError::decoding_error("timestamp hour is out of range"))?;
         if input.is_empty() {
             return IonResult::decoding_error("timestamps with an hour must also specify a minute");
         }
         let (minute_var_uint, input) = input.read_var_uint()?;
-        let minute = u32::try_from(minute_var_uint.value()).map_err(|_| {
-            IonError::decoding_error("timestamp minute was too large to fit in a u32")
-        })?;
+        let minute = u32::try_from(minute_var_uint.value())
+            .map_err(|_| IonError::decoding_error("timestamp minute is out of range"))?;
         let builder = builder.with_hour_and_minute(hour, minute);
         if input.is_empty() {
             let timestamp = if is_known_offset {
@@ -685,9 +680,8 @@ impl<'top> LazyRawBinaryValue_1_0<'top> {
         // Second precision
 
         let (second_var_uint, input) = input.read_var_uint()?;
-        let second = u32::try_from(second_var_uint.value()).map_err(|_| {
-            IonError::decoding_error("timestamp second was too large to fit in a u32")
-        })?;
+        let second = u32::try_from(second_var_uint.value())
+            .map_err(|_| IonError::decoding_error("timestamp second is out of range"))?;
         let builder = builder.with_second(second);
         if input.is_empty() {
             let timestamp = if is_known_offset {
@@ -851,18 +845,57 @@ mod tests {
     const MAX: usize = MAX_READ_WRITE_DEPTH as usize;
 
     #[rstest]
-    #[case::month(
-        "month",
-        &[
-            0xE0, 0x01, 0x00, 0xEA, 0x6B, 0xBC, 0x0F, 0xE5, 0x10, 0x00, 0x00, 0x00, 0x8C,
-            0x81, 0x80, 0x80,
-        ],
-    )]
     #[case::offset(
         "offset",
+        // Encodes 4_294_967_296, which wraps to 0 as an i32.
         &[
-            0xE0, 0x01, 0x00, 0xEA, 0x6B, 0x10, 0x00, 0x00, 0x00, 0x80, 0x0F, 0xE5, 0x8C,
-            0x81, 0x80, 0x80,
+            0xE0, 0x01, 0x00, 0xEA, 0x67, 0x10, 0x00, 0x00, 0x00, 0x80, 0x0F, 0xE5,
+        ],
+    )]
+    #[case::year(
+        "year",
+        // Encodes 4_294_969_317, which wraps to 2021 as a u32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x66, 0xBC, 0x10, 0x00, 0x00, 0x0F, 0xE5,
+        ],
+    )]
+    #[case::month(
+        "month",
+        // Encodes 4_294_967_308, which wraps to 12 as a u32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x68, 0xBC, 0x0F, 0xE5, 0x10, 0x00, 0x00, 0x00, 0x8C,
+        ],
+    )]
+    #[case::day(
+        "day",
+        // Encodes 4_294_967_297, which wraps to 1 as a u32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x69, 0xBC, 0x0F, 0xE5, 0x8C, 0x10, 0x00, 0x00, 0x00,
+            0x81,
+        ],
+    )]
+    #[case::hour(
+        "hour",
+        // Encodes 4_294_967_296, which wraps to 0 as a u32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x6B, 0xBC, 0x0F, 0xE5, 0x8C, 0x81, 0x10, 0x00, 0x00,
+            0x00, 0x80, 0x80,
+        ],
+    )]
+    #[case::minute(
+        "minute",
+        // Encodes 4_294_967_296, which wraps to 0 as a u32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x6B, 0xBC, 0x0F, 0xE5, 0x8C, 0x81, 0x80, 0x10, 0x00,
+            0x00, 0x00, 0x80,
+        ],
+    )]
+    #[case::second(
+        "second",
+        // Encodes 4_294_967_296, which wraps to 0 as a u32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x6C, 0xBC, 0x0F, 0xE5, 0x8C, 0x81, 0x80, 0x80, 0x10,
+            0x00, 0x00, 0x00, 0x80,
         ],
     )]
     fn rejects_timestamp_fields_that_do_not_fit_target_type(
@@ -874,11 +907,9 @@ mod tests {
         let IonError::Decoding(error) = error else {
             panic!("expected a decoding error, found {error:?}");
         };
-        if usize::BITS > u32::BITS {
-            assert!(
-                error.description().contains(field_name),
-                "expected error to identify {field_name}, got: {error}"
-            );
+        if field_name == "offset" || usize::BITS > u32::BITS {
+            let expected_message = format!("timestamp {field_name} is out of range");
+            assert_eq!(error.description(), expected_message);
         }
     }
 
