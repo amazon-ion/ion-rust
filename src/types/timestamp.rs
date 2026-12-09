@@ -643,10 +643,21 @@ impl Timestamp {
         ((self.packed_fields >> SECOND_SHIFT) & SECOND_MASK) as u32
     }
 
-    /// Return a UTC timestamp for this [Timestamp]
+    /// Returns a UTC timestamp for this [Timestamp].
+    ///
+    /// An unknown offset on a timestamp with time fields becomes a known `+00:00` offset.
+    /// Timestamps less precise than hour-and-minute do not carry an offset and are returned
+    /// unchanged.
     pub fn to_utc(&self) -> Timestamp {
         let offset_minutes = match self.offset() {
-            None => return self.clone(),
+            None if self.precision() < TimestampPrecision::HourAndMinute => return self.clone(),
+            // An unknown offset means the fields are already in UTC.
+            None => {
+                let mut utc = self.clone();
+                utc.packed_fields |= (OFFSET_BIAS as u64) << OFFSET_SHIFT;
+                return utc;
+            }
+            Some(0) => return self.clone(),
             Some(m) => m as i16,
         };
         let (uy, umo, ud, uh, umi) = add_offset_to_utc(
@@ -660,8 +671,6 @@ impl Timestamp {
         // Pack directly without validation — the source timestamp was already
         // valid, and UTC conversion can produce year 0 (e.g., 0001-01-01T00:30+01:00
         // → 0000-12-31T23:30 UTC). This is fine for comparison purposes.
-        // TODO(#1033, #1034): to_utc should set offset to 0 (+00:00), not unknown.
-        // Keeping unknown offset to match prior behavior for now.
         let packed = Self::pack_masked(
             self.precision(),
             uy,
@@ -670,7 +679,7 @@ impl Timestamp {
             uh,
             umi,
             self.second() as u8,
-            OFFSET_UNKNOWN_SENTINEL,
+            OFFSET_BIAS as u16,
             self.subsecond_digit_count(),
         );
         Timestamp {
@@ -2238,6 +2247,45 @@ mod timestamp_tests {
         assert_eq!(london.hour(), 4);
         assert_eq!(london.minute(), 59);
         assert_eq!(london.second(), 0);
+        assert_eq!(london.offset(), Some(0));
+        assert_eq!(london.to_string(), "2023-01-01T04:59:00+00:00");
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::minute_precision(
+        TimestampBuilder::with_ymd(2024, 6, 15)
+            .with_hour_and_minute(12, 30)
+            .build(),
+        "2024-06-15T12:30+00:00"
+    )]
+    #[case::second_precision(
+        TimestampBuilder::with_ymd(2024, 6, 15)
+            .with_hms(12, 30, 45)
+            .build(),
+        "2024-06-15T12:30:45+00:00"
+    )]
+    fn to_utc_makes_unknown_time_offset_known(
+        #[case] timestamp: IonResult<Timestamp>,
+        #[case] expected_text: &str,
+    ) -> IonResult<()> {
+        let utc = timestamp?.to_utc();
+        assert_eq!(utc.offset(), Some(0));
+        assert_eq!(utc.to_string(), expected_text);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::year(TimestampBuilder::with_year(2024).build())]
+    #[case::month(TimestampBuilder::with_year(2024).with_month(6).build())]
+    #[case::day(TimestampBuilder::with_ymd(2024, 6, 15).build())]
+    fn to_utc_keeps_date_only_offset_unknown(
+        #[case] timestamp: IonResult<Timestamp>,
+    ) -> IonResult<()> {
+        let timestamp = timestamp?;
+        let utc = timestamp.to_utc();
+        assert_eq!(utc, timestamp);
+        assert_eq!(utc.offset(), None);
         Ok(())
     }
 
