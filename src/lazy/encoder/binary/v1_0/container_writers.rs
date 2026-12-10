@@ -152,8 +152,6 @@ pub(crate) fn write_annotations_prefix(
 /// container writer must be closed or dropped, not leaked; a leaked writer leaves its partial
 /// encoding in the buffer.
 pub struct BinaryContainerWriter_1_0<'value> {
-    // A byte containing the high nibble of the encoded container's type descriptor.
-    type_code: u8,
     // The container's encoding, from where it begins to the end of the buffer.
     encoding: TruncateOnDrop<'value>,
     // Where the container's reserved header begins. If the container is annotated, its reserved
@@ -163,20 +161,15 @@ pub struct BinaryContainerWriter_1_0<'value> {
 }
 
 impl<'value> BinaryContainerWriter_1_0<'value> {
-    pub fn new(type_code: u8, buffer: &'value mut Vec<u8>) -> Self {
+    pub fn new(buffer: &'value mut Vec<u8>) -> Self {
         let encoding = TruncateOnDrop::new(buffer);
         let header = encoding.start;
         encoding.buffer.resize(header + HEADER_RESERVE, 0);
-        Self {
-            type_code,
-            encoding,
-            header,
-        }
+        Self { encoding, header }
     }
 
     /// Like [`new`](Self::new), but wraps the container in `annotations` (if there are any).
     pub fn new_annotated(
-        type_code: u8,
         buffer: &'value mut Vec<u8>,
         annotations: &AnnotationsVec<'_>,
     ) -> IonResult<Self> {
@@ -184,25 +177,22 @@ impl<'value> BinaryContainerWriter_1_0<'value> {
         write_annotations_prefix(encoding.buffer, annotations)?;
         let header = encoding.buffer.len();
         encoding.buffer.resize(header + HEADER_RESERVE, 0);
-        Ok(Self {
-            type_code,
-            encoding,
-            header,
-        })
+        Ok(Self { encoding, header })
     }
 
     fn is_annotated(&self) -> bool {
         self.header != self.encoding.start
     }
 
-    /// Fills in the reserved header(s), shifting the encoding where a header turned out shorter or
-    /// longer than [`HEADER_RESERVE`].
-    pub fn end(mut self) {
+    /// Fills in the reserved header(s) with the container's `type_code` (the high nibble of its type
+    /// descriptor), shifting the encoding where a header turned out shorter or longer than
+    /// [`HEADER_RESERVE`].
+    pub fn end(mut self, type_code: u8) {
         let body_start = self.header + HEADER_RESERVE;
         let body_length = self.encoding.buffer.len() - body_start;
         let header_size = header_length(body_length);
         if self.is_annotated() {
-            self.end_annotated(body_length, header_size);
+            self.end_annotated(type_code, body_length, header_size);
         } else {
             shift_tail(
                 self.encoding.buffer,
@@ -211,7 +201,7 @@ impl<'value> BinaryContainerWriter_1_0<'value> {
             );
             write_header(
                 &mut self.encoding.buffer[self.header..self.header + header_size],
-                self.type_code,
+                type_code,
                 body_length,
             );
         }
@@ -221,7 +211,7 @@ impl<'value> BinaryContainerWriter_1_0<'value> {
     /// The annotated part of `end`, kept out of line so that closing an unannotated container
     /// stays small.
     #[inline(never)]
-    fn end_annotated(&mut self, body_length: usize, header_size: usize) {
+    fn end_annotated(&mut self, type_code: u8, body_length: usize, header_size: usize) {
         let body_start = self.header + HEADER_RESERVE;
         let header_shift = header_size as isize - HEADER_RESERVE as isize;
         let start = self.encoding.start;
@@ -241,7 +231,7 @@ impl<'value> BinaryContainerWriter_1_0<'value> {
         let header = (self.header as isize + wrapper_shift) as usize;
         write_header(
             &mut self.encoding.buffer[header..header + header_size],
-            self.type_code,
+            type_code,
             body_length,
         );
         write_header(
@@ -279,18 +269,14 @@ impl<'value> BinaryListWriter_1_0<'value> {
     }
 
     pub(crate) fn new(buffer: &'value mut Vec<u8>) -> Self {
-        BinaryListWriter_1_0::with_container_writer(BinaryContainerWriter_1_0::new(
-            LIST_TYPE_CODE,
-            buffer,
-        ))
+        BinaryListWriter_1_0::with_container_writer(BinaryContainerWriter_1_0::new(buffer))
     }
 
     pub(crate) fn new_annotated(
         buffer: &'value mut Vec<u8>,
         annotations: &AnnotationsVec<'_>,
     ) -> IonResult<Self> {
-        let container_writer =
-            BinaryContainerWriter_1_0::new_annotated(LIST_TYPE_CODE, buffer, annotations)?;
+        let container_writer = BinaryContainerWriter_1_0::new_annotated(buffer, annotations)?;
         Ok(Self::with_container_writer(container_writer))
     }
 }
@@ -312,7 +298,7 @@ impl SequenceWriter for BinaryListWriter_1_0<'_> {
     type Resources = ();
 
     fn close(self) -> IonResult<Self::Resources> {
-        self.container_writer.end();
+        self.container_writer.end(LIST_TYPE_CODE);
         Ok(())
     }
 }
@@ -334,7 +320,7 @@ impl SequenceWriter for BinarySExpWriter_1_0<'_> {
     type Resources = ();
 
     fn close(self) -> IonResult<Self::Resources> {
-        self.container_writer.end();
+        self.container_writer.end(SEXP_TYPE_CODE);
         Ok(())
     }
 }
@@ -351,7 +337,7 @@ impl<'value> BinarySExpWriter_1_0<'value> {
     }
 
     pub(crate) fn new(buffer: &'value mut Vec<u8>) -> Self {
-        let container_writer = BinaryContainerWriter_1_0::new(SEXP_TYPE_CODE, buffer);
+        let container_writer = BinaryContainerWriter_1_0::new(buffer);
         Self::with_container_writer(container_writer)
     }
 
@@ -359,8 +345,7 @@ impl<'value> BinarySExpWriter_1_0<'value> {
         buffer: &'value mut Vec<u8>,
         annotations: &AnnotationsVec<'_>,
     ) -> IonResult<Self> {
-        let container_writer =
-            BinaryContainerWriter_1_0::new_annotated(SEXP_TYPE_CODE, buffer, annotations)?;
+        let container_writer = BinaryContainerWriter_1_0::new_annotated(buffer, annotations)?;
         Ok(Self::with_container_writer(container_writer))
     }
 }
@@ -377,15 +362,14 @@ impl<'value> BinaryStructWriter_1_0<'value> {
     }
 
     pub(crate) fn new(buffer: &'value mut Vec<u8>) -> Self {
-        Self::with_container_writer(BinaryContainerWriter_1_0::new(STRUCT_TYPE_CODE, buffer))
+        Self::with_container_writer(BinaryContainerWriter_1_0::new(buffer))
     }
 
     pub(crate) fn new_annotated(
         buffer: &'value mut Vec<u8>,
         annotations: &AnnotationsVec<'_>,
     ) -> IonResult<Self> {
-        let container_writer =
-            BinaryContainerWriter_1_0::new_annotated(STRUCT_TYPE_CODE, buffer, annotations)?;
+        let container_writer = BinaryContainerWriter_1_0::new_annotated(buffer, annotations)?;
         Ok(Self::with_container_writer(container_writer))
     }
 }
@@ -422,7 +406,7 @@ impl MakeValueWriter for BinaryStructWriter_1_0<'_> {
 
 impl StructWriter for BinaryStructWriter_1_0<'_> {
     fn close(self) -> IonResult<()> {
-        self.container_writer.end();
+        self.container_writer.end(STRUCT_TYPE_CODE);
         Ok(())
     }
 

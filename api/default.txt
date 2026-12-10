@@ -734,6 +734,8 @@ pub fn ion_rs::Struct::iter(&self) -> ion_rs::types::struct::FieldIterator<'_>
 pub fn ion_rs::Struct::len(&self) -> usize
 impl core::cmp::PartialEq for ion_rs::Struct
 pub fn ion_rs::Struct::eq(&self, &Self) -> bool
+impl core::convert::From<alloc::vec::Vec<(ion_rs::Symbol, ion_rs::Element)>> for ion_rs::Struct
+pub fn ion_rs::Struct::from(alloc::vec::Vec<(ion_rs::Symbol, ion_rs::Element)>) -> Self
 impl core::convert::From<ion_rs::Struct> for ion_rs::Value
 pub fn ion_rs::Value::from(ion_rs::Struct) -> Self
 impl core::convert::TryFrom<ion_rs::Element> for ion_rs::Struct

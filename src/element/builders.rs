@@ -219,7 +219,7 @@ impl StructBuilder {
 
     /// Builds a [`Struct`] with the previously specified fields.
     pub fn build(self) -> Struct {
-        Struct::from_iter(self.fields)
+        Struct::from(self.fields)
     }
 }
 
