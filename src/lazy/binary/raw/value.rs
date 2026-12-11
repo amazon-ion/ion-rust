@@ -704,8 +704,11 @@ impl<'top> LazyRawBinaryValue_1_0<'top> {
             input.read_int(coefficient_size_in_bytes)?
         };
 
-        let builder = builder
-            .with_fractional_seconds(Decimal::new(subsecond_coefficient, subsecond_exponent));
+        // `build()` rejects the `u64::MAX` and `u32::MAX` substitutes for out-of-range values.
+        let builder = builder.with_fraction_and_precision(
+            subsecond_coefficient.value().as_u64().unwrap_or(u64::MAX),
+            u32::try_from(subsecond_exponent.min(0).unsigned_abs()).unwrap_or(u32::MAX),
+        );
         let timestamp = if is_known_offset {
             builder.localize_to_offset(offset_minutes).build()
         } else {
@@ -827,6 +830,7 @@ mod tests {
     use rstest::rstest;
 
     use crate::constants::MAX_READ_WRITE_DEPTH;
+    use crate::ion_data::IonEq;
     use crate::lazy::any_encoding::AnyEncoding;
     use crate::lazy::binary::raw::reader::LazyRawBinaryReader_1_0;
     use crate::lazy::binary::test_utilities::{
@@ -838,8 +842,8 @@ mod tests {
     use crate::read_config::assert_max_read_depth_exceeded;
     use crate::result::IonFailure;
     use crate::{
-        v1_0, Decoder, EncodingContext, IonError, IonInput, IonResult, IonType, IonVersion,
-        LazyValue, Reader, ValueRef,
+        v1_0, Decimal, Decoder, EncodingContext, IonError, IonInput, IonResult, IonType,
+        IonVersion, LazyValue, Reader, Timestamp, ValueRef,
     };
 
     const MAX: usize = MAX_READ_WRITE_DEPTH as usize;
@@ -911,6 +915,61 @@ mod tests {
             let expected_message = format!("timestamp {field_name} is out of range");
             assert_eq!(error.description(), expected_message);
         }
+    }
+
+    /// Reads `2023-08-13T10:30:45` UTC with the fractional seconds encoded as `exponent` (a VarInt)
+    /// and `coefficient` (an Int). When `expected` holds a `(coefficient, exponent)` pair, the test
+    /// compares the result with the timestamp built from that pair; when it is `None`, the test
+    /// expects the builder to reject the fraction.
+    #[rstest]
+    #[case::three_digits(&[0xC3], &[0x7B], Some((123, -3)))]
+    #[case::trailing_zero(&[0xC4], &[0x04, 0xCE], Some((1230, -4)))]
+    #[case::eighteen_digits(
+        &[0xD2],
+        &[0x01, 0xB6, 0x9B, 0x4B, 0xA6, 0x30, 0xF3, 0x4E],
+        Some((123_456_789_012_345_678, -18))
+    )]
+    #[case::negative_zero_coefficient(&[0xC3], &[0x80], Some((0, -3)))]
+    #[case::positive_exponent(&[0x81], &[], Some((0, 1)))]
+    #[case::negative_coefficient(&[0xC3], &[0x81], None)]
+    #[case::one_second(&[0xC1], &[0x0A], None)]
+    #[case::nineteen_digits(&[0xD3], &[0x01], None)]
+    // The coefficient is 2^64, so the fraction is about 18.4 seconds.
+    #[case::coefficient_over_u64(&[0xD2], &[0x01, 0, 0, 0, 0, 0, 0, 0, 0], None)]
+    // `1d1` is 10 seconds.
+    #[case::positive_exponent_nonzero(&[0x81], &[0x01], None)]
+    // The exponent is -(2^32 + 3), whose magnitude wraps to 3 under `as u32`.
+    #[case::exponent_beyond_u32(&[0x50, 0x00, 0x00, 0x00, 0x83], &[0x7B], None)]
+    fn reads_timestamp_fraction(
+        #[case] exponent: &[u8],
+        #[case] coefficient: &[u8],
+        #[case] expected: Option<(i64, i64)>,
+    ) -> IonResult<()> {
+        // Offset +00:00, then 2023-08-13T10:30:45 as VarUInts.
+        let mut contents = vec![0x80, 0x0F, 0xE7, 0x88, 0x8D, 0x8A, 0x9E, 0xAD];
+        contents.extend_from_slice(exponent);
+        contents.extend_from_slice(coefficient);
+        let data = [&[0xE0, 0x01, 0x00, 0xEA][..], &binary_value(0x60, contents)].concat();
+        let actual = crate::Element::read_one(data);
+        match expected {
+            Some((coefficient, exponent)) => {
+                let expected = Timestamp::with_ymd(2023, 8, 13)
+                    .with_hms(10, 30, 45)
+                    .with_fractional_seconds(Decimal::new(coefficient, exponent))
+                    .with_offset(0)
+                    .build()?;
+                let actual = actual?.expect_timestamp()?;
+                assert!(
+                    actual.ion_eq(&expected),
+                    "expected `{expected}`, got `{actual}`"
+                );
+            }
+            None => assert!(
+                matches!(actual, Err(IonError::IllegalOperation(_))),
+                "expected an out-of-range fraction error, found {actual:?}"
+            ),
+        }
+        Ok(())
     }
 
     #[test]

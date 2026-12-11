@@ -36,7 +36,6 @@ use crate::{
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump as BumpAllocator;
 use ice_code::ice as cold_path;
-use num_bigint::BigUint;
 use smallvec::SmallVec;
 use winnow::combinator::alt;
 use winnow::combinator::preceded;
@@ -1035,29 +1034,16 @@ impl MatchedTimestamp {
             }
             fractional_end += 1;
         }
-        let fractional_text = matched_input
-            .slice(fractional_start, fractional_end - fractional_start)
-            .as_text()
-            .unwrap();
-        let timestamp = match fractional_text.len() {
-            len if len <= 9 => {
-                let fraction = u32::from_str(fractional_text).unwrap();
-                let multiplier = 10u32.pow(9 - len as u32);
-                let nanoseconds = fraction * multiplier;
-                timestamp.with_nanoseconds_and_precision(nanoseconds, len as u32)
-            }
-            _ => {
-                // For less common precisions, store a Decimal
-                cold_path! {{
-                    let big = BigUint::parse_bytes(fractional_text.as_bytes(), 10).unwrap();
-                    let mut le = big.to_bytes_le();
-                    le.push(0);
-                    let coefficient = Int::from_le_signed_bytes(&le);
-                    let decimal = Decimal::new(coefficient, -(fractional_text.len() as i64));
-                    timestamp.with_fractional_seconds(decimal)
-                }}
-            }
-        };
+        let digits = &matched_input.bytes()[fractional_start..fractional_end];
+        // A coefficient too large for a `u64` saturates; `build()` rejects its precision.
+        let coefficient = digits
+            .iter()
+            .try_fold(0u64, |acc, &digit| {
+                acc.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+            })
+            .unwrap_or(u64::MAX);
+        let precision_digits = u32::try_from(digits.len()).unwrap_or(u32::MAX);
+        let timestamp = timestamp.with_fraction_and_precision(coefficient, precision_digits);
 
         if let Some(offset) = offset_minutes {
             timestamp.with_offset(offset).build()
@@ -1240,10 +1226,12 @@ impl MatchedClob {
 
 #[cfg(test)]
 mod tests {
+    use crate::ion_data::IonEq;
     use crate::lazy::bytes_ref::BytesRef;
     use crate::lazy::expanded::{EncodingContext, EncodingContextRef};
     use crate::lazy::text::buffer::TextBuffer;
-    use crate::{Decimal, Element, Int, IonResult, Timestamp};
+    use crate::{Decimal, Element, Int, IonError, IonResult, Timestamp};
+    use rstest::rstest;
     use winnow::combinator::peek;
     use winnow::Parser;
 
@@ -1555,6 +1543,44 @@ mod tests {
         // >18 digits: rejected
         assert!(parse_timestamp("2023-08-13T10:30:45.1234567890123456789Z").is_err());
 
+        Ok(())
+    }
+
+    /// Reads `2023-08-13T10:30:45.<fraction>Z`. When `expected` holds a `(coefficient, exponent)`
+    /// pair, the test compares the result with the timestamp built from that pair; when it is
+    /// `None`, the test expects the builder to reject the fraction.
+    #[rstest]
+    #[case::leading_zeros("000000000027", Some((27, -12)))]
+    #[case::trailing_zero("1230", Some((1230, -4)))]
+    #[case::sixteen_digits("1234567890123456", Some((1_234_567_890_123_456, -16)))]
+    #[case::eighteen_digits("123456789012345678", Some((123_456_789_012_345_678, -18)))]
+    #[case::largest_eighteen_digits("999999999999999999", Some((999_999_999_999_999_999, -18)))]
+    #[case::nineteen_digits("1234567890123456789", None)]
+    // The digit fold saturates instead of overflowing.
+    #[case::twenty_five_digits("9999999999999999999999999", None)]
+    fn read_timestamp_fraction(
+        #[case] fraction: &str,
+        #[case] expected: Option<(i64, i64)>,
+    ) -> IonResult<()> {
+        let actual = Element::read_one(format!("2023-08-13T10:30:45.{fraction}Z"));
+        match expected {
+            Some((coefficient, exponent)) => {
+                let expected = Timestamp::with_ymd(2023, 8, 13)
+                    .with_hms(10, 30, 45)
+                    .with_fractional_seconds(Decimal::new(coefficient, exponent))
+                    .with_offset(0)
+                    .build()?;
+                let actual = actual?.expect_timestamp()?;
+                assert!(
+                    actual.ion_eq(&expected),
+                    "expected `{expected}`, got `{actual}`"
+                );
+            }
+            None => assert!(
+                matches!(actual, Err(IonError::IllegalOperation(_))),
+                "expected an out-of-range fraction error, found {actual:?}"
+            ),
+        }
         Ok(())
     }
 

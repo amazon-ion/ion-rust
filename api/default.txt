@@ -57,6 +57,36 @@ impl core::fmt::Debug for ion_rs::decimal::Coefficient
 pub fn ion_rs::decimal::Coefficient::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::fmt::Display for ion_rs::decimal::Coefficient
 pub fn ion_rs::decimal::Coefficient::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub mod ion_rs::timestamp
+pub struct ion_rs::timestamp::TimestampBuilder<T>
+impl ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasDay>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasDay>::with_hms(self, u32, u32, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasSeconds>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasDay>::with_hour(self, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasHour>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasDay>::with_hour_and_minute(self, u32, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasMinute>
+impl ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasHour>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasHour>::with_minute(self, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasMinute>
+impl ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasMinute>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasMinute>::with_second(self, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasSeconds>
+impl ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasMonth>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasMonth>::with_day(self, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasDay>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasMonth>::with_day0(self, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasDay>
+impl ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasSeconds>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasSeconds>::with_fraction_and_precision(self, u64, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasFractionalSeconds>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasSeconds>::with_fractional_seconds(self, ion_rs::Decimal) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasFractionalSeconds>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasSeconds>::with_microseconds(self, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasFractionalSeconds>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasSeconds>::with_milliseconds(self, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasFractionalSeconds>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasSeconds>::with_nanoseconds(self, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasFractionalSeconds>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasSeconds>::with_nanoseconds_and_precision(self, u32, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasFractionalSeconds>
+impl ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasYear>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasYear>::with_month(self, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasMonth>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasYear>::with_month0(self, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasMonth>
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasYear>::with_year(u32) -> Self
+pub fn ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasYear>::with_ymd(u32, u32, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasDay>
+impl<S: ion_rs::types::timestamp::SupportsOffset> ion_rs::timestamp::TimestampBuilder<S>
+pub fn ion_rs::timestamp::TimestampBuilder<S>::localize_to_offset(self, i32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasOffset>
+pub fn ion_rs::timestamp::TimestampBuilder<S>::with_offset(self, i32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasOffset>
+impl<T> ion_rs::timestamp::TimestampBuilder<T>
+pub fn ion_rs::timestamp::TimestampBuilder<T>::build(self) -> ion_rs::IonResult<ion_rs::Timestamp>
 pub mod ion_rs::v1_0
 pub struct ion_rs::v1_0::Binary
 impl core::convert::From<ion_rs::v1_0::Binary> for ion_rs::WriteConfig<ion_rs::v1_0::Binary>
@@ -832,8 +862,8 @@ pub fn ion_rs::Timestamp::offset(&self) -> core::option::Option<i32>
 pub fn ion_rs::Timestamp::precision(&self) -> ion_rs::TimestampPrecision
 pub fn ion_rs::Timestamp::second(&self) -> u32
 pub fn ion_rs::Timestamp::to_utc(&self) -> ion_rs::Timestamp
-pub fn ion_rs::Timestamp::with_year(u32) -> ion_rs::types::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasYear>
-pub fn ion_rs::Timestamp::with_ymd(u32, u32, u32) -> ion_rs::types::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasDay>
+pub fn ion_rs::Timestamp::with_year(u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasYear>
+pub fn ion_rs::Timestamp::with_ymd(u32, u32, u32) -> ion_rs::timestamp::TimestampBuilder<ion_rs::types::timestamp::HasDay>
 pub fn ion_rs::Timestamp::year(&self) -> u32
 impl core::cmp::Eq for ion_rs::Timestamp
 impl core::cmp::Ord for ion_rs::Timestamp
