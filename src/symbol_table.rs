@@ -1,9 +1,6 @@
 use std::fmt::{Debug, Formatter};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, RandomState};
 use std::num::NonZeroU32;
-
-use hashbrown::HashTable;
-use rustc_hash::FxHasher;
 
 use crate::constants::v1_0;
 use crate::lazy::any_encoding::IonVersion;
@@ -228,14 +225,327 @@ impl SymbolTable {
     }
 }
 
-/// Hashes symbol text for the writer's keyless lookup index.
-// Inlined into each lookup and into the index's hasher closures, which run for every entry each
-// time the index grows.
+/// The keys of a [`WriterSymbolTable`]'s [`TextKey`] hash. They are drawn at random when the
+/// table's index is first allocated, which keys the hash of text of every length per table. Symbol
+/// IDs are assigned in insertion order, so the keys do not affect what a writer encodes.
+#[derive(Clone, Copy)]
+struct TextKeySeed {
+    /// XORed into the first operand of the multiply that hashes text with words, and the initial
+    /// value of the first of [`hash_long_text`]'s two states.
+    first: u64,
+    /// XORed into the second operand of the multiply that hashes text with words, and the initial
+    /// value of `hash_long_text`'s second state.
+    second: u64,
+    /// XORed into the second operand of the multiply that mixes each of `hash_long_text`'s 16-byte
+    /// chunks.
+    third: u64,
+}
+
+impl TextKeySeed {
+    /// The keys of a table whose index has not been allocated. An index with no slots finds no
+    /// key, so no key made with these is compared.
+    const PLACEHOLDER: Self = Self::from_random(0);
+
+    fn random() -> Self {
+        Self::from_random(RandomState::new().hash_one(0u64))
+    }
+
+    const fn from_random(random: u64) -> Self {
+        // The constants are the digits of pi that `rustc-hash`'s `hash_bytes` uses as its initial
+        // state and its chunk constant.
+        Self {
+            first: 0x243f_6a88_85a3_08d3 ^ random,
+            second: 0x1319_8a2e_0370_7344 ^ random.rotate_left(32),
+            third: 0xa409_3822_299f_31d0 ^ random.rotate_left(16),
+        }
+    }
+}
+
+/// The two halves of the 128-bit product of `x` and `y`, XORed. The full product is computed on
+/// targets of every pointer width.
 #[inline]
-fn symbol_text_hash(text: &str) -> u64 {
-    let mut hasher = FxHasher::default();
-    text.hash(&mut hasher);
-    hasher.finish()
+fn multiply_mix(x: u64, y: u64) -> u64 {
+    let product = (x as u128).wrapping_mul(y as u128);
+    product as u64 ^ (product >> 64) as u64
+}
+
+/// The hash of text longer than [`TextKey::MAX_WORDS_LEN`] bytes: the 16-byte chunk loop and final
+/// mix of `rustc-hash`'s `hash_bytes`, with the initial state and the chunk constant taken from
+/// `seed`.
+#[inline]
+fn hash_long_text(bytes: &[u8], seed: &TextKeySeed) -> u64 {
+    let len = bytes.len();
+    debug_assert!(len > TextKey::MAX_WORDS_LEN);
+    let mut s0 = seed.first;
+    let mut s1 = seed.second;
+    // A chunk starts only where more than 16 bytes remain. The last 16 are mixed in after the loop.
+    for chunk in bytes[..len - 1].chunks_exact(16) {
+        let mixed = multiply_mix(
+            s0 ^ read_u64_le(chunk, 0),
+            seed.third ^ read_u64_le(chunk, 8),
+        );
+        s0 = s1;
+        s1 = mixed;
+    }
+    s0 ^= read_u64_le(bytes, len - 16);
+    s1 ^= read_u64_le(bytes, len - 8);
+    multiply_mix(s0, s1) ^ len as u64
+}
+
+/// What the writer's lookup index knows about a text: its length, its hash and, for text of at most
+/// [`TextKey::MAX_WORDS_LEN`] bytes, two words holding its first and last 8 bytes (overlapping
+/// when the text is shorter than 16), its first and last 4, or its first, middle, and last bytes.
+/// Those cover every byte, so two texts of the same length with the same words are equal.
+#[derive(Clone, Copy)]
+struct TextKey {
+    len: usize,
+    words: Option<(u64, u64)>,
+    hash: u64,
+}
+
+impl TextKey {
+    const MAX_WORDS_LEN: usize = 16;
+
+    /// The words' hash is a single 64x64-bit multiply of the two words. Longer text is hashed with
+    /// [`hash_long_text`].
+    #[inline]
+    fn new(text: &str, seed: &TextKeySeed) -> Self {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let words = match len {
+            0 => (0, 0),
+            1..=3 => (
+                bytes[0] as u64 | (bytes[len / 2] as u64) << 8 | (bytes[len - 1] as u64) << 16,
+                0,
+            ),
+            4..=7 => (
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64,
+                u32::from_le_bytes([
+                    bytes[len - 4],
+                    bytes[len - 3],
+                    bytes[len - 2],
+                    bytes[len - 1],
+                ]) as u64,
+            ),
+            8..=Self::MAX_WORDS_LEN => (read_u64_le(bytes, 0), read_u64_le(bytes, len - 8)),
+            _ => {
+                return Self {
+                    len,
+                    words: None,
+                    hash: hash_long_text(bytes, seed),
+                };
+            }
+        };
+        Self {
+            len,
+            words: Some(words),
+            hash: multiply_mix(words.0 ^ seed.first, words.1 ^ seed.second ^ len as u64),
+        }
+    }
+
+    /// The bits of the key a slot stores: 24 bits of the hash and a length byte, which is the
+    /// length of text with words and `MAX_WORDS_LEN + 1` for any longer text. So text with words
+    /// never has the tag of text of another length.
+    #[inline]
+    fn tag(&self) -> u32 {
+        (self.hash as u32) << 8 | self.len.min(Self::MAX_WORDS_LEN + 1) as u32
+    }
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8], at: usize) -> u64 {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&bytes[at..at + 8]);
+    u64::from_le_bytes(word)
+}
+
+/// The writer's text lookup index: an open-addressed table that probes linearly from the slot the
+/// hash's top bits select.
+///
+/// A writer's symbols are only ever added until the whole table is cleared, and this relies on it:
+/// there are no removals (so no tombstones), every entry's hash and slot are kept in insertion order
+/// so that growing never re-hashes text and clearing touches only occupied slots, and the
+/// [`TextKey`] words of each SID's text are kept by SID so that a probe compares two words instead
+/// of reading the text arena.
+struct SymbolIndex {
+    /// `tag << 32 | sid` (see [`TextKey::tag`]), or `0` for an empty slot: SID 0 has no text, so it
+    /// is never indexed. Empty, or a power-of-two number of slots that is at least two, at most half
+    /// of them occupied, so that every probe sequence reaches an empty slot.
+    slots: Vec<u64>,
+    /// The `TextKey` words of each SID's text, by SID, or `(0, 0)` for text too long to have words.
+    /// Empty, or one element for each SID below `NUM_SYSTEM_SIDS + capacity()`. Only the words of
+    /// SIDs in a slot are read; those of other SIDs are `(0, 0)` or left from before a `clear`.
+    words: Vec<(u64, u64)>,
+    /// Each entry's hash and slot, in insertion order. Only the hash's top 32 bits are kept: a slot
+    /// index is the hash's top `64 - shift` bits, and `shift` is at least 32 for any table of up to
+    /// 2^32 slots, the most a `u32` slot position can address.
+    entries: Vec<(u32, u32)>,
+    /// `64 - log2(slots.len())`, which shifts a hash down to a slot index.
+    shift: u32,
+}
+
+impl SymbolIndex {
+    /// The number of Ion 1.0 system SIDs, including `$0`, which come before the first user SID.
+    /// `words` keeps room for them ahead of the user SIDs.
+    const NUM_SYSTEM_SIDS: usize = v1_0::system_symbol_ids::ION_SHARED_SYMBOL_TABLE + 1;
+
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            words: Vec::new(),
+            entries: Vec::new(),
+            shift: u64::BITS,
+        }
+    }
+
+    /// The number of entries the index can hold without growing.
+    fn capacity(&self) -> usize {
+        self.slots.len() / 2
+    }
+
+    /// The largest number of entries that any of the index's allocations has room for, not
+    /// counting the system SIDs that `words` keeps room for.
+    fn retained_capacity(&self) -> usize {
+        self.capacity()
+            .max(self.entries.capacity())
+            .max(self.words.capacity().saturating_sub(Self::NUM_SYSTEM_SIDS))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the SID of the text that `key` describes. `long_text_eq` compares the text of a
+    /// candidate SID when the text is too long for `key` to have words.
+    ///
+    /// When `key` has words, a slot whose tag matches holds text of the same length (see
+    /// [`TextKey::tag`]), so equal words mean equal text.
+    #[inline]
+    fn find(
+        &self,
+        key: &TextKey,
+        mut long_text_eq: impl FnMut(SymbolId) -> bool,
+    ) -> Option<SymbolId> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let tag = key.tag();
+        // Masked so that indexing needs no bounds check; the shift alone keeps it in range.
+        let mut index = (key.hash >> self.shift) as usize & mask;
+        loop {
+            let slot = self.slots[index];
+            if slot == 0 {
+                return None;
+            }
+            if (slot >> 32) as u32 == tag {
+                let sid = slot as u32 as SymbolId;
+                let matches = match key.words {
+                    Some(words) => self.words[sid] == words,
+                    None => long_text_eq(sid),
+                };
+                if matches {
+                    return Some(sid);
+                }
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    /// Grows the index if needed so that it can hold `additional` more entries.
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        let needed = self.entries.len() + additional;
+        if needed > self.capacity() {
+            self.grow(needed);
+        }
+    }
+
+    #[inline(never)]
+    fn grow(&mut self, needed: usize) {
+        let num_slots = (needed * 2).next_power_of_two();
+        let old_slots = std::mem::replace(&mut self.slots, vec![0; num_slots]);
+        self.shift = u64::BITS - num_slots.trailing_zeros();
+        debug_assert!(self.shift >= 32);
+        for (hash_high, position) in &mut self.entries {
+            let hash = (*hash_high as u64) << 32;
+            let index = Self::first_empty_slot(&self.slots, self.shift, hash);
+            self.slots[index] = old_slots[*position as usize];
+            *position = index as u32;
+        }
+        // Exact, so that neither outgrows what `retained_capacity` reports for the slots. A SID
+        // that `insert` adds is at most `NUM_SYSTEM_SIDS` plus the number of entries before it,
+        // which is less than `capacity`, so `words` has an element for it.
+        let capacity = self.capacity();
+        self.entries.reserve_exact(capacity - self.entries.len());
+        let num_words = Self::NUM_SYSTEM_SIDS + capacity;
+        self.words.reserve_exact(num_words - self.words.len());
+        self.words.resize(num_words, (0, 0));
+    }
+
+    #[inline]
+    fn first_empty_slot(slots: &[u64], shift: u32, hash: u64) -> usize {
+        let mask = slots.len() - 1;
+        // The shift alone keeps the index in range. The mask lets the compiler drop the bounds
+        // check where it can prove `slots` is non-empty, as in `grow`.
+        let mut index = (hash >> shift) as usize & mask;
+        while slots[index] != 0 {
+            index = (index + 1) & mask;
+        }
+        index
+    }
+
+    /// Adds `sid`, whose text `key` describes and is not already indexed.
+    ///
+    /// User SIDs are assigned densely and every one is indexed, so `sid` is at most
+    /// `NUM_SYSTEM_SIDS` plus the number of entries before it, and `words` has an element for it
+    /// once `reserve` makes room for one more entry.
+    fn insert(&mut self, key: &TextKey, sid: u32) {
+        self.reserve(1);
+        debug_assert!(
+            (sid as usize) < self.words.len(),
+            "SID {sid} is past the dense user SIDs the index has room for"
+        );
+        self.words[sid as usize] = key.words.unwrap_or((0, 0));
+        let index = Self::first_empty_slot(&self.slots, self.shift, key.hash);
+        self.slots[index] = (key.tag() as u64) << 32 | sid as u64;
+        // The 4 GiB text arena holds fewer than 2^30 distinct texts, so there are at most 2^31
+        // slots.
+        self.entries.push(((key.hash >> 32) as u32, index as u32));
+    }
+
+    /// Empties the index. `words` keeps its contents, which no slot refers to until `insert`
+    /// overwrites them.
+    fn clear(&mut self) {
+        for &(_, position) in &self.entries {
+            self.slots[position as usize] = 0;
+        }
+        self.entries.clear();
+    }
+
+    /// Releases the memory beyond what `capacity` entries need. The index must be empty.
+    fn shrink_to(&mut self, capacity: usize) {
+        debug_assert!(self.entries.is_empty());
+        // At least two slots, so that `shift` is less than 64.
+        let num_slots = (capacity * 2).next_power_of_two().max(2);
+        if num_slots < self.slots.len() {
+            self.slots = vec![0; num_slots];
+            self.shift = u64::BITS - num_slots.trailing_zeros();
+        }
+        // The slots that are kept can hold more than `capacity` entries, and `insert` relies on
+        // `words` covering all of them.
+        let capacity = self.capacity();
+        self.entries.shrink_to(capacity);
+        let num_words = Self::NUM_SYSTEM_SIDS + capacity;
+        self.words.truncate(num_words);
+        self.words.shrink_to(num_words);
+    }
 }
 
 /// Symbol text stored back to back in one `String`, addressed by symbol ID.
@@ -268,8 +578,8 @@ impl SymbolTexts {
     }
 
     /// Appends `text` and returns its symbol ID, or returns an `Err` if the arena would exceed
-    /// `u32::MAX` bytes.
-    fn insert(&mut self, text: &str) -> IonResult<SymbolId> {
+    /// `u32::MAX` bytes or the symbol ID would not fit in a `u32`.
+    fn insert(&mut self, text: &str) -> IonResult<u32> {
         let start = self.arena.len();
         // The system symbols are inserted first and have non-empty text, so `end` is never 0.
         let end = start
@@ -277,7 +587,8 @@ impl SymbolTexts {
             .and_then(|end| u32::try_from(end).ok())
             .and_then(NonZeroU32::new)
             .ok_or_else(|| IonError::encoding_error("symbol table text exceeds 4 GiB"))?;
-        let sid = self.ranges.len();
+        let sid = u32::try_from(self.ranges.len())
+            .map_err(|_| IonError::encoding_error("symbol table exceeds u32::MAX symbols"))?;
         self.arena.push_str(text);
         self.ranges.push(Some((start as u32, end)));
         Ok(sid)
@@ -312,7 +623,10 @@ pub struct WriterSymbolTable {
     /// The SIDs of the user symbols, and of the system symbols `get_or_add` has looked up since the
     /// index was allocated, found by their text. A system symbol is added with its own SID and is
     /// never pending, and text is never assigned a second SID, so each text maps to its lowest SID.
-    ids_by_text: HashTable<SymbolId>,
+    ids_by_text: SymbolIndex,
+    /// The keys of `ids_by_text`'s hash: [`TextKeySeed::PLACEHOLDER`] until the index is
+    /// allocated, then keys drawn at random, which are kept for the table's lifetime.
+    text_key_seed: TextKeySeed,
     num_pending: usize,
 }
 
@@ -330,7 +644,8 @@ impl WriterSymbolTable {
             ),
             // Allocated by the first `get_or_add` of user text, so a writer that interns only
             // system text never allocates it.
-            ids_by_text: HashTable::new(),
+            ids_by_text: SymbolIndex::new(),
+            text_key_seed: TextKeySeed::PLACEHOLDER,
             num_pending: 0,
         };
         table.texts.insert_unknown_text(); // $0
@@ -378,19 +693,38 @@ impl WriterSymbolTable {
     /// The Ion spec requires the lowest SID when more than one maps to the same text. This table
     /// assigns at most one SID to any text: a new SID only to text that neither `ids_by_text` nor
     /// the system symbols hold. So the only matching SID is the lowest.
+    #[inline]
     pub(crate) fn get_or_add(&mut self, text: impl AsRef<str>) -> IonResult<SymbolId> {
         let text = text.as_ref();
-        let hash = symbol_text_hash(text);
-        // Text this table already holds, including system text looked up before, is found here.
-        // An index with no allocation holds nothing, so this needs no capacity test.
+        // Text of at most `TextKey::MAX_WORDS_LEN` bytes always has `TextKey` words (see
+        // `TextKey`), which cover every byte, so it is found by comparing them and needs no text
+        // comparison. Keeping this common case short, with the hashing and comparison of longer
+        // text out of line, measured faster.
+        if text.len() <= TextKey::MAX_WORDS_LEN {
+            let key = TextKey::new(text, &self.text_key_seed);
+            debug_assert!(key.words.is_some());
+            // Text this table already holds, including system text looked up before, is found
+            // here. An index with no allocation holds nothing, so this needs no capacity test.
+            if let Some(sid) = self.ids_by_text.find(&key, |_| false) {
+                return Ok(sid);
+            }
+            return self.add(text, key);
+        }
+        self.get_or_add_long_text(text)
+    }
+
+    /// [`get_or_add`](Self::get_or_add) for text too long to have `TextKey` words.
+    #[inline(never)]
+    fn get_or_add_long_text(&mut self, text: &str) -> IonResult<SymbolId> {
+        let key = TextKey::new(text, &self.text_key_seed);
         let texts = &self.texts;
-        if let Some(&sid) = self
+        if let Some(sid) = self
             .ids_by_text
-            .find(hash, |sid| texts.get_bytes(*sid) == Some(text.as_bytes()))
+            .find(&key, |sid| texts.get_bytes(sid) == Some(text.as_bytes()))
         {
             return Ok(sid);
         }
-        self.add(text, hash)
+        self.add(text, key)
     }
 
     /// Returns the SID of `text`, which `ids_by_text` does not hold, and indexes it: a system
@@ -398,32 +732,33 @@ impl WriterSymbolTable {
     // Out of line so that `get_or_add`'s lookup, which almost always finds the text, does not
     // keep this path's state live across its probe.
     #[inline(never)]
-    fn add(&mut self, text: &str, hash: u64) -> IonResult<SymbolId> {
+    fn add(&mut self, text: &str, mut key: TextKey) -> IonResult<SymbolId> {
         let system_sid = Self::system_sid_for(self.ion_version, text);
         if self.ids_by_text.capacity() == 0 {
             // System text is resolved without allocating the index.
             if let Some(sid) = system_sid {
                 return Ok(sid);
             }
+            // `key` was made with the placeholder keys. The index never returns to having no
+            // slots, so the keys are drawn once per table. Drawing them here rather than in `new`
+            // means a writer that adds no user symbols, such as a text writer, never draws them.
+            self.text_key_seed = TextKeySeed::random();
+            key = TextKey::new(text, &self.text_key_seed);
             // Starts the index at its working size rather than growing it a doubling at a time.
-            // The index is empty, so the hasher is never called.
-            self.ids_by_text
-                .reserve(Self::INITIAL_USER_SYMBOL_CAPACITY, |_| 0);
+            self.ids_by_text.reserve(Self::INITIAL_USER_SYMBOL_CAPACITY);
         }
         let sid = match system_sid {
-            // Later lookups of this system text find its SID in the index.
-            Some(sid) => sid,
+            // Later lookups of this system text find its SID in the index. System SIDs are less
+            // than 10.
+            Some(sid) => sid as u32,
             None => {
                 let sid = self.texts.insert(text)?;
                 self.num_pending += 1;
                 sid
             }
         };
-        let texts = &self.texts;
-        self.ids_by_text.insert_unique(hash, sid, |sid| {
-            symbol_text_hash(texts.get(*sid).expect("indexed SIDs have text"))
-        });
-        Ok(sid)
+        self.ids_by_text.insert(&key, sid);
+        Ok(sid as SymbolId)
     }
 
     /// If defined, returns the lowest Symbol ID associated with the provided text, as the Ion spec
@@ -431,10 +766,9 @@ impl WriterSymbolTable {
     pub fn sid_for(&self, text: impl AsRef<str>) -> Option<SymbolId> {
         let text = text.as_ref();
         self.ids_by_text
-            .find(symbol_text_hash(text), |sid| {
-                self.texts.get_bytes(*sid) == Some(text.as_bytes())
+            .find(&TextKey::new(text, &self.text_key_seed), |sid| {
+                self.texts.get_bytes(sid) == Some(text.as_bytes())
             })
-            .copied()
             .or_else(|| Self::system_sid_for(self.ion_version, text))
     }
 
@@ -489,12 +823,11 @@ impl WriterSymbolTable {
 
         // The index holds user symbols and looked-up system symbols, neither of which outlives the
         // document; system symbols are found again by `system_sid_for`.
-        let oversized = self.ids_by_text.capacity() > max_retained_symbols;
+        let oversized = self.ids_by_text.retained_capacity() > max_retained_symbols;
         self.ids_by_text.clear();
         if oversized {
-            // The table is empty, so the hasher is never called.
             self.ids_by_text
-                .shrink_to(Self::INITIAL_USER_SYMBOL_CAPACITY, |_| 0);
+                .shrink_to(Self::INITIAL_USER_SYMBOL_CAPACITY);
         }
     }
 
@@ -505,7 +838,7 @@ impl WriterSymbolTable {
         self.texts
             .ranges
             .capacity()
-            .max(self.ids_by_text.capacity())
+            .max(self.ids_by_text.retained_capacity())
     }
 
     /// The number of symbol-text bytes this table can retain without reallocating.
@@ -583,6 +916,250 @@ mod writer_symbol_table_tests {
     use super::*;
     use rstest::rstest;
 
+    /// Text of every `TextKey` length class is found again, and text of the same length that
+    /// differs in any one byte is not mistaken for it.
+    #[rstest]
+    fn lookups_distinguish_text_of_every_length(
+        #[values(0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 40)] len: usize,
+    ) -> IonResult<()> {
+        let text: String = (0..len).map(|i| (b'a' + i as u8 % 26) as char).collect();
+        let mut table = WriterSymbolTable::new(IonVersion::v1_0);
+        // Allocates the index, so that the lookups below go through it.
+        table.get_or_add("first")?;
+        let sid = table.get_or_add(&text)?;
+        assert_eq!(table.get_or_add(&text)?, sid);
+        assert_eq!(table.sid_for(&text), Some(sid));
+        for position in 0..len {
+            let mut changed = text.clone();
+            changed.replace_range(position..position + 1, "Z");
+            assert_eq!(table.sid_for(&changed), None, "{changed:?}");
+            assert_ne!(table.get_or_add(&changed)?, sid, "{changed:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn lookups_survive_index_growth() -> IonResult<()> {
+        let mut table = WriterSymbolTable::new(IonVersion::v1_0);
+        let sids = (0..1000)
+            .map(|i| table.get_or_add(format!("symbol{i}")))
+            .collect::<IonResult<Vec<_>>>()?;
+        for (i, sid) in sids.iter().enumerate() {
+            assert_eq!(table.sid_for(format!("symbol{i}")), Some(*sid));
+            assert_eq!(table.get_or_add(format!("symbol{i}"))?, *sid);
+        }
+        assert_eq!(table.sid_for("name"), Some(4));
+        assert_eq!(table.sid_for("symbol1000"), None);
+        Ok(())
+    }
+
+    /// Text of one repeated byte has the same `TextKey` words at every length in a size class, and
+    /// each length is still a different symbol.
+    #[rstest]
+    fn runs_of_one_byte_are_distinct_at_every_length(
+        #[values("a", "\0")] byte: &str,
+    ) -> IonResult<()> {
+        let mut table = WriterSymbolTable::new(IonVersion::v1_0);
+        let texts: Vec<String> = (0..=TextKey::MAX_WORDS_LEN + 1)
+            .map(|len| byte.repeat(len))
+            .collect();
+        let sids = texts
+            .iter()
+            .map(|text| table.get_or_add(text))
+            .collect::<IonResult<Vec<_>>>()?;
+        let first_user_sid = table.num_system_symbols();
+        assert_eq!(
+            sids,
+            (first_user_sid..first_user_sid + texts.len()).collect::<Vec<_>>()
+        );
+        for (text, sid) in texts.iter().zip(&sids) {
+            assert_eq!(table.sid_for(text), Some(*sid), "{text:?}");
+        }
+        Ok(())
+    }
+
+    /// After a reset that follows growth, no slot is occupied, no old text is found, and new text
+    /// gets SIDs from the first user SID again. With `shrink_first`, the index was grown, shrunk by
+    /// a reset, and grown again before that.
+    #[rstest]
+    fn lookups_after_a_reset_that_follows_growth(
+        #[values(false, true)] shrink_first: bool,
+    ) -> IonResult<()> {
+        const NUM_TEXTS: usize = 100;
+        // Text without words when `i % 3 == 2`, and with words otherwise.
+        fn text(round: usize, i: usize) -> String {
+            if i % 3 == 2 {
+                format!("round {round}, a symbol longer than sixteen bytes {i}")
+            } else {
+                format!("r{round}s{i}")
+            }
+        }
+        let mut table = WriterSymbolTable::new(IonVersion::v1_0);
+        let first_user_sid = table.num_system_symbols();
+        if shrink_first {
+            for i in 0..NUM_TEXTS {
+                table.get_or_add(text(0, i))?;
+            }
+            table.reset_for_reuse(64, usize::MAX);
+            assert!(table.ids_by_text.capacity() <= 64);
+        }
+        for i in 0..NUM_TEXTS {
+            assert_eq!(table.get_or_add(text(1, i))?, first_user_sid + i);
+        }
+        table.reset_for_reuse(usize::MAX, usize::MAX);
+        assert!(table.ids_by_text.slots.iter().all(|&slot| slot == 0));
+        for i in 0..NUM_TEXTS {
+            assert_eq!(table.sid_for(text(1, i)), None, "{}", text(1, i));
+        }
+        // Other text, added in reverse order. A SID whose first-round text had words now has text
+        // with other words or with none, and one whose text had none now has text with words. So
+        // the `words` that the first round left for a SID never match its new text's, and a lookup
+        // of text with words finds it only if `insert` replaced them.
+        let reversed_sid = |i: usize| first_user_sid + NUM_TEXTS - 1 - i;
+        for i in (0..NUM_TEXTS).rev() {
+            assert_eq!(table.get_or_add(text(2, i))?, reversed_sid(i));
+        }
+        for i in 0..NUM_TEXTS {
+            assert_eq!(table.sid_for(text(1, i)), None, "{}", text(1, i));
+            assert_eq!(
+                table.sid_for(text(2, i)),
+                Some(reversed_sid(i)),
+                "{}",
+                text(2, i)
+            );
+        }
+        Ok(())
+    }
+
+    /// Text with words that are all zero, like those stored for long text, is not found as a long
+    /// text with the same hash, even when the two lengths are equal in their low 8 bits.
+    #[rstest]
+    #[case::empty("", 256)]
+    #[case::one_nul("\0", 257)]
+    #[case::four_nuls("\0\0\0\0", 260)]
+    #[case::eight_nuls("\0\0\0\0\0\0\0\0", 264)]
+    fn short_text_does_not_match_long_text_with_its_hash(
+        #[case] text: &str,
+        #[case] long_len: usize,
+    ) {
+        let short = TextKey::new(text, &TextKeySeed::random());
+        let long = TextKey {
+            len: long_len,
+            words: None,
+            hash: short.hash,
+        };
+        let mut index = SymbolIndex::new();
+        index.insert(&long, 10);
+        // Every long text compares equal here, so only the tag and the words tell the keys apart.
+        assert_eq!(index.find(&short, |_| true), None);
+        assert_eq!(index.find(&long, |_| true), Some(10));
+    }
+
+    /// Keys with the same hash and words whose lengths are in the same size class, as text of one
+    /// repeated byte has, do not match: the tag holds the length.
+    #[rstest]
+    #[case::one_to_three_bytes(1, 3)]
+    #[case::four_to_seven_bytes(4, 7)]
+    #[case::eight_to_sixteen_bytes(8, 16)]
+    fn short_keys_of_different_lengths_do_not_match(#[case] len: usize, #[case] other_len: usize) {
+        let key = |len| TextKey {
+            len,
+            words: Some((1, 2)),
+            hash: 0x1234_5678_9abc_def0,
+        };
+        let mut index = SymbolIndex::new();
+        index.insert(&key(len), 10);
+        assert_eq!(index.find(&key(other_len), |_| true), None);
+        assert_eq!(index.find(&key(len), |_| true), Some(10));
+    }
+
+    /// Keys with the same hash and length share a tag and probe the same slots; each is still found
+    /// by its words.
+    #[test]
+    fn keys_with_equal_tags_are_told_apart_by_their_words() {
+        let hash = 0x1234_5678_9abc_def0;
+        let first = TextKey {
+            len: 5,
+            words: Some((1, 2)),
+            hash,
+        };
+        let second = TextKey {
+            len: 5,
+            words: Some((1, 3)),
+            hash,
+        };
+        let mut index = SymbolIndex::new();
+        index.insert(&first, 10);
+        assert_eq!(index.find(&second, |_| true), None);
+        index.insert(&second, 11);
+        assert_eq!(index.find(&first, |_| true), Some(10));
+        assert_eq!(index.find(&second, |_| true), Some(11));
+    }
+
+    /// Long-text keys with the same tag are told apart by `long_text_eq` alone.
+    #[test]
+    fn long_keys_with_equal_tags_are_told_apart_by_their_text() {
+        let key = TextKey {
+            len: 40,
+            words: None,
+            hash: 0x1234_5678_9abc_def0,
+        };
+        let mut index = SymbolIndex::new();
+        index.insert(&key, 10);
+        index.insert(&key, 11);
+        assert_eq!(index.find(&key, |sid| sid == 11), Some(11));
+        assert_eq!(index.find(&key, |sid| sid == 10), Some(10));
+        assert_eq!(index.find(&key, |_| false), None);
+    }
+
+    /// A probe that reaches the last slot continues at the first, both when inserting and when
+    /// growing re-places entries.
+    #[test]
+    fn probes_wrap_around_to_the_first_slot() {
+        let keys: Vec<TextKey> = (0..3)
+            .map(|i| TextKey {
+                len: 5,
+                words: Some((i, 0)),
+                hash: u64::MAX,
+            })
+            .collect();
+        let mut index = SymbolIndex::new();
+        for (sid, key) in (10..).zip(&keys) {
+            index.insert(key, sid);
+        }
+        assert_ne!(index.slots[0], 0);
+        for (sid, key) in (10..).zip(&keys) {
+            assert_eq!(index.find(key, |_| true), Some(sid as SymbolId));
+        }
+    }
+
+    /// After `shrink_to`, the index holds as many entries as its capacity without growing, for a
+    /// requested capacity that is smaller than the one the kept slots give.
+    #[rstest]
+    fn index_holds_its_capacity_after_shrinking(#[values(0, 17, 32)] requested: usize) {
+        let mut index = SymbolIndex::new();
+        index.reserve(64);
+        index.shrink_to(requested);
+        let capacity = index.capacity();
+        assert!(capacity >= requested);
+        let keys: Vec<TextKey> = (0..capacity as u64)
+            .map(|i| TextKey {
+                len: 5,
+                words: Some((i, 0)),
+                hash: i.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            })
+            .collect();
+        let first_sid = SymbolIndex::NUM_SYSTEM_SIDS as u32;
+        for (sid, key) in (first_sid..).zip(&keys) {
+            index.insert(key, sid);
+        }
+        assert_eq!(index.capacity(), capacity);
+        for (sid, key) in (first_sid..).zip(&keys) {
+            assert_eq!(index.find(key, |_| true), Some(sid as SymbolId));
+        }
+    }
+
     #[test]
     fn new_table_holds_only_system_symbols_and_sid_zero() {
         let table = WriterSymbolTable::new(IonVersion::v1_0);
@@ -591,6 +1168,7 @@ mod writer_symbol_table_tests {
         assert!(table.sid_is_valid(0));
         assert_eq!(table.text_for(0), None);
         assert_eq!(table.len(), 10);
+        assert_eq!(table.num_system_symbols(), SymbolIndex::NUM_SYSTEM_SIDS);
         assert_eq!(table.num_pending(), 0);
     }
 
@@ -647,18 +1225,121 @@ mod writer_symbol_table_tests {
         Ok(())
     }
 
-    #[test]
-    fn index_is_allocated_by_the_first_get_or_add_of_user_text() -> IonResult<()> {
+    /// The first `get_or_add` of user text allocates the index and draws its keys, and indexes the
+    /// text with those keys, so that later lookups find it.
+    #[rstest]
+    #[case::short("foo")]
+    #[case::long("a symbol longer than sixteen bytes")]
+    fn index_is_allocated_by_the_first_get_or_add_of_user_text(
+        #[case] text: &str,
+    ) -> IonResult<()> {
         let mut table = WriterSymbolTable::new(IonVersion::v1_0);
         assert_eq!(table.ids_by_text.capacity(), 0);
         table.reset_for_reuse(usize::MAX, usize::MAX);
         assert_eq!(table.ids_by_text.capacity(), 0);
+        assert_eq!(table.sid_for(text), None);
         assert_eq!(table.get_or_add("name")?, 4);
         assert_eq!(table.ids_by_text.capacity(), 0);
 
-        assert_eq!(table.get_or_add("foo")?, 10);
+        assert_eq!(table.get_or_add(text)?, 10);
         assert!(table.ids_by_text.capacity() >= WriterSymbolTable::INITIAL_USER_SYMBOL_CAPACITY);
+        assert_eq!(table.sid_for(text), Some(10));
+        assert_eq!(table.get_or_add(text)?, 10);
+        assert_eq!(table.len(), 11);
         Ok(())
+    }
+
+    fn seed_words(seed: &TextKeySeed) -> (u64, u64, u64) {
+        (seed.first, seed.second, seed.third)
+    }
+
+    /// A table uses the placeholder keys until its index is allocated, and keeps the keys it draws
+    /// then across resets, including one that shrinks the index.
+    #[test]
+    fn keys_are_drawn_when_the_index_is_allocated_and_kept() -> IonResult<()> {
+        let placeholder = seed_words(&TextKeySeed::PLACEHOLDER);
+        let mut table = WriterSymbolTable::new(IonVersion::v1_0);
+        table.get_or_add("name")?;
+        assert_eq!(seed_words(&table.text_key_seed), placeholder);
+
+        for i in 0..WriterSymbolTable::INITIAL_USER_SYMBOL_CAPACITY * 2 {
+            table.get_or_add(format!("s{i}"))?;
+        }
+        let drawn = seed_words(&table.text_key_seed);
+        assert_ne!(drawn, placeholder);
+        table.reset_for_reuse(usize::MAX, usize::MAX);
+        assert!(table.ids_by_text.capacity() > WriterSymbolTable::INITIAL_USER_SYMBOL_CAPACITY);
+        table.reset_for_reuse(0, 0);
+        assert_eq!(
+            table.ids_by_text.capacity(),
+            WriterSymbolTable::INITIAL_USER_SYMBOL_CAPACITY
+        );
+        assert_eq!(table.get_or_add("foo")?, 10);
+        assert_eq!(seed_words(&table.text_key_seed), drawn);
+        Ok(())
+    }
+
+    /// A 64-byte text whose bytes 32..40 are the mix of its first chunk under `seed`, and a copy
+    /// that differs in byte 40.
+    fn texts_built_from_the_chunk_mix(seed: &TextKeySeed) -> (Vec<u8>, Vec<u8>) {
+        let mut text: Vec<u8> = (0..64).map(|i| b'a' + i % 26).collect();
+        let first_mix = multiply_mix(
+            seed.first ^ read_u64_le(&text, 0),
+            seed.third ^ read_u64_le(&text, 8),
+        );
+        text[32..40].copy_from_slice(&first_mix.to_le_bytes());
+        let mut other = text.clone();
+        other[40] ^= 1;
+        (text, other)
+    }
+
+    /// A 40-byte text whose bytes 8..16 are `seed.third`, and a copy that differs in byte 0.
+    fn texts_built_from_the_chunk_constant(seed: &TextKeySeed) -> (Vec<u8>, Vec<u8>) {
+        let mut text = vec![b'x'; 40];
+        text[8..16].copy_from_slice(&seed.third.to_le_bytes());
+        let mut other = text.clone();
+        other[0] ^= 1;
+        (text, other)
+    }
+
+    /// The keys change how every byte range of long text is mixed. Each case builds two texts from
+    /// `seed` that differ in one byte outside the last 16; `seed` leaves that byte out of the hash,
+    /// and `other_seed` mixes it in.
+    #[rstest]
+    #[case::chunk_mix(texts_built_from_the_chunk_mix)]
+    #[case::chunk_constant(texts_built_from_the_chunk_constant)]
+    fn long_text_hash_is_keyed(#[case] build_texts: fn(&TextKeySeed) -> (Vec<u8>, Vec<u8>)) {
+        let seed = TextKeySeed::from_random(1);
+        let other_seed = TextKeySeed::from_random(2);
+        let (text, other) = build_texts(&seed);
+        assert_eq!(hash_long_text(&text, &seed), hash_long_text(&other, &seed));
+        assert_ne!(
+            hash_long_text(&text, &other_seed),
+            hash_long_text(&other, &other_seed)
+        );
+    }
+
+    /// Under fixed keys, the hash of long text has a fixed value. The hash uses only `u64` and
+    /// `u128` arithmetic, so the value does not depend on the target's pointer width.
+    #[test]
+    fn long_text_hash_has_a_known_value() {
+        let text = "a symbol longer than sixteen bytes";
+        let hash = hash_long_text(text.as_bytes(), &TextKeySeed::from_random(1));
+        assert_eq!(hash, 0x1b80_77dc_f5e5_bb29, "{hash:#018x}");
+    }
+
+    /// The index takes slot positions from the top bits of the hash, so the hashes of long text
+    /// vary in their top 32 bits.
+    #[test]
+    fn long_text_hashes_vary_in_their_top_32_bits() {
+        let seed = TextKeySeed::from_random(1);
+        let top_bits: std::collections::HashSet<u32> = (0..1000)
+            .map(|i| {
+                let text = format!("a symbol longer than sixteen bytes {i}");
+                (TextKey::new(&text, &seed).hash >> 32) as u32
+            })
+            .collect();
+        assert!(top_bits.len() > 990, "{} distinct", top_bits.len());
     }
 
     /// Text that is close to a system symbol's is not one, so `get_or_add` gives it a new SID.
@@ -741,6 +1422,26 @@ mod writer_symbol_table_tests {
 
         assert_eq!(table.get_or_add("foo")?, 10);
         assert_eq!(table.pending_texts().collect::<Vec<_>>(), [Some("foo")]);
+        Ok(())
+    }
+
+    /// An index filled to its capacity retains exactly that capacity, so a reset whose symbol cap
+    /// is that capacity keeps the index. `words` also holds the system SIDs, which do not count
+    /// against the cap.
+    #[test]
+    fn reset_for_reuse_keeps_an_index_filled_to_the_cap() -> IonResult<()> {
+        let cap = WriterSymbolTable::INITIAL_USER_SYMBOL_CAPACITY * 2;
+        let mut table = WriterSymbolTable::new(IonVersion::v1_0);
+        for i in 0..cap {
+            table.get_or_add(format!("s{i}"))?;
+        }
+        assert_eq!(table.ids_by_text.capacity(), cap);
+        assert_eq!(table.ids_by_text.retained_capacity(), cap);
+
+        table.reset_for_reuse(cap, usize::MAX);
+
+        assert_eq!(table.ids_by_text.capacity(), cap);
+        assert_eq!(table.ids_by_text.retained_capacity(), cap);
         Ok(())
     }
 
