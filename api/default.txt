@@ -764,6 +764,7 @@ impl ion_rs::Symbol
 pub fn ion_rs::Symbol::expect_text(&self) -> ion_rs::IonResult<&str>
 pub fn ion_rs::Symbol::owned<I: core::convert::Into<alloc::string::String>>(I) -> ion_rs::Symbol
 pub fn ion_rs::Symbol::shared(alloc::sync::Arc<str>) -> ion_rs::Symbol
+pub fn ion_rs::Symbol::shared_text(&str) -> ion_rs::Symbol
 pub const fn ion_rs::Symbol::static_text(&'static str) -> ion_rs::Symbol
 pub fn ion_rs::Symbol::text(&self) -> core::option::Option<&str>
 pub fn ion_rs::Symbol::unknown_text() -> ion_rs::Symbol
@@ -803,6 +804,13 @@ pub fn ion_rs::SymbolRef<'a>::with_text(&'a str) -> ion_rs::SymbolRef<'a>
 pub fn ion_rs::SymbolRef<'a>::with_unknown_text() -> Self
 impl core::borrow::Borrow<str> for ion_rs::SymbolRef<'_>
 pub fn ion_rs::SymbolRef<'_>::borrow(&self) -> &str
+impl core::cmp::Eq for ion_rs::SymbolRef<'_>
+impl core::cmp::Ord for ion_rs::SymbolRef<'_>
+pub fn ion_rs::SymbolRef<'_>::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for ion_rs::SymbolRef<'_>
+pub fn ion_rs::SymbolRef<'_>::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for ion_rs::SymbolRef<'_>
+pub fn ion_rs::SymbolRef<'_>::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
 impl core::convert::From<ion_rs::SymbolRef<'_>> for ion_rs::Value
 pub fn ion_rs::Value::from(ion_rs::SymbolRef<'_>) -> Self
 impl core::fmt::Debug for ion_rs::SymbolRef<'_>

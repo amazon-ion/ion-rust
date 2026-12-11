@@ -730,7 +730,8 @@ impl Element {
             Value::String(text) => Ok(text.to_string()),
             Value::Symbol(sym) => match sym.text {
                 SymbolText::Shared(shared) => Ok((*shared).to_string()),
-                SymbolText::Owned(owned) => Ok(owned),
+                SymbolText::Owned(owned) => Ok(owned.into_string()),
+                SymbolText::Inline(inline) => Ok(inline.as_str().to_string()),
                 SymbolText::Unknown => {
                     let sym = Self {
                         value: Value::Symbol(Symbol::unknown_text()),
@@ -1803,6 +1804,18 @@ mod value_tests {
     {
         // assert that both element construction methods create the same element
         assert_eq!(e1.into(), e2.into());
+    }
+
+    /// `try_into_text` returns the text of a symbol value for each way a `Symbol` stores its text.
+    #[rstest]
+    #[case::inline(Symbol::from("foo"), "foo")]
+    #[case::owned(Symbol { text: SymbolText::Owned(Box::from("foo")) }, "foo")]
+    #[case::shared(Symbol::shared("foo".into()), "foo")]
+    #[case::static_text(Symbol::static_text("foo"), "foo")]
+    fn symbol_try_into_text(#[case] symbol: Symbol, #[case] expected: &str) -> IonResult<()> {
+        let text = Element::from(symbol).try_into_text()?;
+        assert_eq!(text, expected);
+        Ok(())
     }
 
     #[rstest]
