@@ -455,24 +455,22 @@ impl Timestamp {
         }
     }
 
-    /// If the precision is [TimestampPrecision::Second], returns a Decimal representation of this Timestamp's
-    /// fractional seconds; otherwise, returns None.
+    /// The fractional seconds as the coefficient and the number of digits of a decimal fraction,
+    /// or `None` if the timestamp has no fractional seconds.
     ///
-    /// For example, a Timestamp with 553 milliseconds would return a Decimal with
-    /// coefficient 553, exponent -3.
-    pub(crate) fn fractional_seconds_as_decimal(&self) -> Option<Decimal> {
-        let digits = self.subsecond_digit_count() as u32;
+    /// For example, a Timestamp with 553 milliseconds returns `Some((553, 3))`.
+    pub(crate) fn fractional_seconds_coefficient(&self) -> Option<(u64, u8)> {
+        let digits = self.subsecond_digit_count();
         if digits == 0 {
             return None;
         }
-        // Convert attoseconds to coefficient at the declared precision.
         // A validated `Timestamp` never exceeds `MAX_FRAC_DIGITS`; the assert catches a regression
         // in construction, and `saturating_sub` keeps the index in `0..=MAX_FRAC_DIGITS` (a valid
         // `POW10` index) rather than panicking in release builds if one ever did.
-        debug_assert!(digits <= MAX_FRAC_DIGITS as u32);
-        let divisor = POW10[MAX_FRAC_DIGITS.saturating_sub(digits as u8) as usize];
-        let coefficient = self.attoseconds / divisor;
-        Some(Decimal::new(coefficient, -(digits as i64)))
+        debug_assert!(digits <= MAX_FRAC_DIGITS);
+        // Convert attoseconds to the coefficient at the declared precision.
+        let divisor = POW10[MAX_FRAC_DIGITS.saturating_sub(digits) as usize];
+        Some((self.attoseconds / divisor, digits))
     }
 
     /// Number of subsecond digits of precision. Returns 0 when precision includes no subsecond
@@ -483,17 +481,9 @@ impl Timestamp {
 
     /// Writes the fractional seconds portion of a text timestamp, including a leading `.`.
     fn format_fractional_seconds<W: std::fmt::Write>(&self, output: &mut W) -> IonResult<()> {
-        let digits = self.subsecond_digit_count() as u32;
-        if digits == 0 {
+        let Some((coefficient, digits)) = self.fractional_seconds_coefficient() else {
             return Ok(());
-        }
-
-        // A validated `Timestamp` never exceeds `MAX_FRAC_DIGITS`; the assert catches a regression
-        // in construction, and `saturating_sub` keeps the index in `0..=MAX_FRAC_DIGITS` (a valid
-        // `POW10` index) rather than panicking in release builds if one ever did.
-        debug_assert!(digits <= MAX_FRAC_DIGITS as u32);
-        let divisor = POW10[MAX_FRAC_DIGITS.saturating_sub(digits as u8) as usize];
-        let coefficient = self.attoseconds / divisor;
+        };
         output.write_str(".")?;
         write_zero_padded(output, coefficient, digits as usize)?;
         Ok(())
@@ -649,7 +639,7 @@ impl Timestamp {
     /// Timestamps less precise than hour-and-minute do not carry an offset and are returned
     /// unchanged.
     pub fn to_utc(&self) -> Timestamp {
-        let offset_minutes = match self.offset() {
+        match self.offset() {
             None if self.precision() < TimestampPrecision::HourAndMinute => return self.clone(),
             // An unknown offset means the fields are already in UTC.
             None => {
@@ -658,16 +648,9 @@ impl Timestamp {
                 return utc;
             }
             Some(0) => return self.clone(),
-            Some(m) => m as i16,
-        };
-        let (uy, umo, ud, uh, umi) = add_offset_to_utc(
-            self.year() as u16,
-            self.month() as u8,
-            self.day() as u8,
-            self.hour() as u8,
-            self.minute() as u8,
-            -offset_minutes,
-        );
+            Some(_) => {}
+        }
+        let (uy, umo, ud, uh, umi) = self.utc_fields();
         // Pack directly without validation — the source timestamp was already
         // valid, and UTC conversion can produce year 0 (e.g., 0001-01-01T00:30+01:00
         // → 0000-12-31T23:30 UTC). This is fine for comparison purposes.
@@ -685,6 +668,27 @@ impl Timestamp {
         Timestamp {
             packed_fields: packed,
             attoseconds: self.attoseconds,
+        }
+    }
+
+    /// The year, month, day, hour, and minute of this timestamp in UTC.
+    ///
+    /// The year is reduced to the 14 bits of the year field. Only a year at either end of that
+    /// range, which the chrono conversions can store, carries or borrows past it in UTC.
+    pub(crate) fn utc_fields(&self) -> (u16, u8, u8, u8, u8) {
+        let year = self.year() as u16;
+        let month = self.month() as u8;
+        let day = self.day() as u8;
+        let hour = self.hour() as u8;
+        let minute = self.minute() as u8;
+        match self.offset() {
+            // An unknown offset means the fields are already in UTC.
+            None | Some(0) => (year, month, day, hour, minute),
+            Some(offset_minutes) => {
+                let (year, month, day, hour, minute) =
+                    add_offset_to_utc(year, month, day, hour, minute, -(offset_minutes as i16));
+                (year & YEAR_MASK as u16, month, day, hour, minute)
+            }
         }
     }
 
@@ -745,7 +749,7 @@ impl Timestamp {
             packed_fields,
             attoseconds,
         };
-        // Must run before `fractional_seconds_as_decimal`, which debug-asserts the digit count.
+        // Must run before `fractional_seconds_coefficient`, which debug-asserts the digit count.
         if candidate.subsecond_digit_count() > MAX_FRAC_DIGITS {
             return IonResult::illegal_operation(format!(
                 "fractional seconds precision ({} digits) exceeds maximum ({})",
@@ -775,9 +779,10 @@ impl Timestamp {
                     .with_month(candidate.month())
                     .with_day(candidate.day())
                     .with_hms(candidate.hour(), candidate.minute(), candidate.second());
-                match candidate.fractional_seconds_as_decimal() {
-                    Some(fraction) => build_with_offset(
-                        seconds.with_fractional_seconds(fraction),
+                match candidate.fractional_seconds_coefficient() {
+                    Some((coefficient, digits)) => build_with_offset(
+                        seconds
+                            .with_fractional_seconds(Decimal::new(coefficient, -(digits as i64))),
                         candidate.offset(),
                     ),
                     None => build_with_offset(seconds, candidate.offset()),
@@ -2286,6 +2291,21 @@ mod timestamp_tests {
         let utc = timestamp.to_utc();
         assert_eq!(utc, timestamp);
         assert_eq!(utc.offset(), None);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::unknown_offset_day_precision("2021-06-15", (2021, 6, 15, 0, 0))]
+    #[case::unknown_offset_minute_precision("2021-06-15T12:30-00:00", (2021, 6, 15, 12, 30))]
+    #[case::utc("2021-06-15T12:30Z", (2021, 6, 15, 12, 30))]
+    #[case::same_day("2021-06-15T12:30+01:00", (2021, 6, 15, 11, 30))]
+    #[case::next_day("2021-06-15T23:30-01:00", (2021, 6, 16, 0, 30))]
+    #[case::previous_day("2021-06-15T00:30+01:00", (2021, 6, 14, 23, 30))]
+    #[case::year_0("0001-01-01T00:30+01:00", (0, 12, 31, 23, 30))]
+    #[case::year_10000("9999-12-31T23:30-01:00", (10000, 1, 1, 0, 30))]
+    fn utc_fields(#[case] text: &str, #[case] expected: (u16, u8, u8, u8, u8)) -> IonResult<()> {
+        let timestamp = Element::read_one(text)?.expect_timestamp()?.clone();
+        assert_eq!(timestamp.utc_fields(), expected, "{timestamp}");
         Ok(())
     }
 

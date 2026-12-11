@@ -7,7 +7,7 @@
 //! and not speed.
 
 use crate::binary::decimal::DecimalBinaryEncoder;
-use crate::binary::timestamp::TimestampBinaryEncoder;
+use crate::binary::timestamp::{encode_timestamp_body, TIMESTAMP_BUFFER_LENGTH};
 use crate::binary::uint::minimal_be_bytes;
 use crate::ion_hash::element_hasher::ElementHasher;
 use crate::ion_hash::type_qualifier::type_qualifier_symbol;
@@ -120,7 +120,8 @@ where
         match value {
             None => {}
             Some(timestamp) => {
-                let _ = self.encode_timestamp(&timestamp)?;
+                let mut buffer = [0u8; TIMESTAMP_BUFFER_LENGTH];
+                self.update_escaping(encode_timestamp_body(&mut buffer, &timestamp));
             }
         };
 
