@@ -977,6 +977,46 @@ mod tests {
         encoding_test(test, &expected_encoding)
     }
 
+    /// Closes an unannotated list with each body length that gets a one-byte header (0 to 13
+    /// bytes). The body bytes are distinct, so a body that moves by the wrong amount or loses a
+    /// byte gives the wrong encoding. The inner list is nested in an outer list, whose body is one
+    /// byte longer and needs a VarUInt length when the inner body is 13 bytes. The IVM goes
+    /// straight to the output, so the leading `0` is the only byte in the writer's encoding buffer
+    /// before the outer list's reserved header. Expecting it unchanged checks that closing does
+    /// not write before that header.
+    #[rstest]
+    fn write_short_container_bodies(
+        #[values(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)] body_length: usize,
+    ) -> IonResult<()> {
+        // The inner body is one string: a one-byte header and `body_length - 1` bytes of text.
+        let text = &"abcdefghijkl"[..body_length.saturating_sub(1)];
+        let mut expected = vec![0x20];
+        let outer_length = 1 + body_length;
+        if outer_length <= 13 {
+            expected.push(0xB0 | outer_length as u8);
+        } else {
+            expected.extend_from_slice(&[0xBE, 0x80 | outer_length as u8]);
+        }
+        expected.push(0xB0 | body_length as u8);
+        if body_length > 0 {
+            expected.push(0x80 | text.len() as u8);
+            expected.extend_from_slice(text.as_bytes());
+        }
+        encoding_test(
+            |writer: &mut BufferWriter<'_>| {
+                writer.write(0)?;
+                let mut outer = writer.value_writer().list_writer()?;
+                let mut inner = outer.value_writer().list_writer()?;
+                if body_length > 0 {
+                    inner.write(text)?;
+                }
+                inner.close()?;
+                outer.close()
+            },
+            &expected,
+        )
+    }
+
     /// A value that is abandoned or fails part way leaves no bytes behind: a container writer
     /// dropped without `close` (including through a failing child), an annotation that cannot be
     /// encoded, or a wrapped value that fails after its annotations. The values around it encode as
