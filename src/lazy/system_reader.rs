@@ -13,8 +13,6 @@ use crate::{
     AnyEncoding, Int, IonError, IonResult, IonType, LazyField, LazyStruct, Symbol, SymbolTable,
     ValueRef,
 };
-use std::ops::Deref;
-use std::sync::Arc;
 
 /// A binary reader that only reads each value that it visits upon request (that is: lazily).
 ///
@@ -276,7 +274,7 @@ impl<Encoding: Decoder, Input: IonInput> SystemReader<Encoding, Input> {
                 if let ValueRef::String(str_ref) = symbol_text_result?.read()? {
                     pending_lst
                         .symbols
-                        .push(Symbol::shared(Arc::from(str_ref.deref())))
+                        .push(Symbol::shared_text(str_ref.text()))
                 } else {
                     // If the value is null or a non-string, we reserve a spot for it in the symbol
                     // table (i.e. it gets a symbol ID) but there is no text associated with it.
