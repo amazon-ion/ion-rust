@@ -30,9 +30,12 @@ pub(crate) fn header_length(length: usize) -> usize {
 #[inline(always)]
 pub(crate) fn shift_tail(buffer: &mut Vec<u8>, from: usize, shift: isize) {
     // A zero shift is checked inline and only an actual move makes a call. Zero is common for
-    // container headers (14–127 byte bodies) and `annot_length` (under 128). Each header that
-    // shrinks to one byte (contents of 13 bytes or fewer) shifts what follows it left by one, so a
-    // small annotated container's body shifts by -2.
+    // container headers (14–127 byte bodies) and `annot_length` (under 128). An unannotated
+    // container with a body of 13 bytes or fewer moves its body in `BinaryContainerWriter_1_0::end`
+    // and does not call this function, so the negative shifts that reach it come from annotated
+    // values. In an annotated value, each header that shrinks to one byte (contents of 13 bytes or
+    // fewer) shifts what follows it left by one, so a small annotated container's body shifts by
+    // -2.
     if shift != 0 {
         move_tail(buffer, from, shift);
     }
@@ -193,6 +196,15 @@ impl<'value> BinaryContainerWriter_1_0<'value> {
         let header_size = header_length(body_length);
         if self.is_annotated() {
             self.end_annotated(type_code, body_length, header_size);
+        } else if body_length <= MAX_INLINE_LENGTH {
+            // A body of 13 bytes or fewer has a one-byte header, so the body moves one byte left,
+            // onto the second reserved byte. This path makes one `memmove` call, whereas going
+            // through `shift_tail` also calls the out-of-line `move_tail`.
+            let body_destination = self.header + 1;
+            let buffer = &mut *self.encoding.buffer;
+            buffer[self.header] = type_code | body_length as u8;
+            buffer.copy_within(body_start.., body_destination);
+            buffer.truncate(body_destination + body_length);
         } else {
             shift_tail(
                 self.encoding.buffer,
