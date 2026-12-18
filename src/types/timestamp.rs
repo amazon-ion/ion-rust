@@ -147,15 +147,10 @@ fn days_in_month(year: u16, month: u8) -> u8 {
     }
 }
 
-fn validate_fields(y: u16, m: u8, d: u8, h: u8, min: u8, s: u8) -> bool {
-    if y > MAX_YEAR {
-        return false;
-    }
-    if !(1..=12).contains(&m) {
-        return false;
-    }
-    let max_day = days_in_month(y, m);
-    d >= 1 && d <= max_day && h <= 23 && min <= 59 && s <= 59
+/// Returns whether `m` is a month and `d` is a day in that month of year `y`. The month is checked
+/// first because [`days_in_month`] requires a month in `1..=12`.
+fn is_valid_date(y: u16, m: u8, d: u8) -> bool {
+    (1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m)
 }
 
 /// Returns an error if `offset_minutes` is outside Ion's valid UTC offset range. Takes an `i32`
@@ -340,106 +335,6 @@ impl Timestamp {
             | (second as u64 & SECOND_MASK) << SECOND_SHIFT
             | (precision as u64 & PRECISION_MASK) << PRECISION_SHIFT
             | (subsecond_digits as u64 & SUBSECOND_PRECISION_MASK) << SUBSECOND_PRECISION_SHIFT
-    }
-
-    /// Direct construction from LOCAL time fields.
-    /// `frac_digits`: number of fractional digits to display (0 = no fractional seconds).
-    /// `attoseconds`: the fractional seconds value normalized to 10^-18 scale.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_fields(
-        precision: TimestampPrecision,
-        offset: Option<i16>,
-        year: u16,
-        month: u8,
-        day: u8,
-        hour: u8,
-        minute: u8,
-        second: u8,
-        frac_digits: u8,
-        attoseconds: u64,
-    ) -> IonResult<Self> {
-        if year == 0 || year > MAX_YEAR {
-            return IonResult::illegal_operation(format!(
-                "Timestamp year '{}' out of range (1-{})",
-                year, MAX_YEAR
-            ));
-        }
-        if precision >= TimestampPrecision::Month
-            && !validate_fields(year, month, day, hour, minute, second)
-        {
-            return IonResult::illegal_operation("one or more timestamp fields are out of range");
-        }
-        if frac_digits > MAX_FRAC_DIGITS {
-            return IonResult::illegal_operation(format!(
-                "fractional seconds precision ({} digits) exceeds maximum ({})",
-                frac_digits, MAX_FRAC_DIGITS
-            ));
-        }
-
-        let offset_raw = match offset {
-            None => OFFSET_UNKNOWN_SENTINEL,
-            Some(m) => {
-                validate_offset_minutes(m as i32)?;
-                (m + OFFSET_BIAS) as u16
-            }
-        };
-
-        let subsecond_digits = frac_digits;
-        let packed = Self::pack_masked(
-            precision,
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            offset_raw,
-            subsecond_digits,
-        );
-
-        Ok(Timestamp {
-            packed_fields: packed,
-            attoseconds,
-        })
-    }
-
-    /// Construction from UTC fields + offset. Adds offset to convert to local time.
-    /// `attoseconds`: fractional seconds normalized to 10^-18 scale.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_utc_fields(
-        precision: TimestampPrecision,
-        offset_minutes: i16,
-        year: u16,
-        month: u8,
-        day: u8,
-        hour: u8,
-        minute: u8,
-        second: u8,
-        frac_digits: u8,
-        attoseconds: u64,
-    ) -> IonResult<Self> {
-        // Validate the raw UTC fields before offset conversion
-        if precision >= TimestampPrecision::Month
-            && !validate_fields(year, month, day, hour, minute, second)
-        {
-            return IonResult::illegal_operation(
-                "one or more timestamp UTC fields are out of range",
-            );
-        }
-        let (ly, lmo, ld, lh, lmi) =
-            add_offset_to_utc(year, month, day, hour, minute, offset_minutes);
-        Self::from_fields(
-            precision,
-            Some(offset_minutes),
-            ly,
-            lmo,
-            ld,
-            lh,
-            lmi,
-            second,
-            frac_digits,
-            attoseconds,
-        )
     }
 
     /// If the precision is [TimestampPrecision::Second], returns the Decimal scale of this Timestamp's
@@ -984,10 +879,9 @@ pub struct TimestampBuilder<T> {
     minute: u32,
     second: u32,
     attoseconds: u64,
-    // Held as `u32` so a precision beyond `MAX_FRAC_DIGITS` is caught by `validate_field_ranges`
-    // before it is narrowed to the `u8` that `Timestamp::from_fields` expects, rather than
-    // silently wrapping into an in-range value. A setter whose input is wider than `u32` saturates
-    // at `u32::MAX`, which validation still rejects.
+    // Held as `u32`, like `year` through `second`, so that `build` can reject a precision beyond
+    // `MAX_FRAC_DIGITS` before narrowing it. A setter whose input is wider than `u32` saturates at
+    // `u32::MAX`.
     fractional_digits: u32,
 }
 
@@ -1011,18 +905,12 @@ impl<T> TimestampBuilder<T> {
     }
 
     /// Confirms that each configured field fits in the corresponding field of the packed
-    /// [`Timestamp`] representation.
-    ///
-    /// [`Timestamp::from_fields`] performs the authoritative validation (including calendar
-    /// rules like the number of days in the given month), but it receives fields that have
-    /// already been narrowed from `u32`/`i32` to `u8`/`u16`/`i16`. This method runs first so
-    /// that a value too large for the narrower type is reported as an error instead of
-    /// silently wrapping into a different, possibly valid-looking value.
+    /// [`Timestamp`] representation. `build` runs the calendar and year checks afterward.
     fn validate_field_ranges(&self) -> IonResult<()> {
         if self.attoseconds >= MAX_ATTOSECONDS {
-            // No value is reported: this also fires for a negative fractional value, which
-            // `with_fractional_seconds` stores as the saturated `u64::MAX` rather than a value the
-            // caller supplied.
+            // No value is reported: this also fires for input that `with_fractional_seconds` (a
+            // negative fraction) and `with_fraction_and_precision` (a coefficient of one second or
+            // more) store as the saturated `u64::MAX` rather than a value the caller supplied.
             return IonResult::illegal_operation(
                 "Timestamp fractional seconds are out of range (must be in [0, 1))",
             );
@@ -1082,41 +970,74 @@ impl<T> TimestampBuilder<T> {
     /// otherwise (no offset, or one set via [`with_offset`](TimestampBuilder::with_offset)) the
     /// fields are taken as-is.
     pub fn build(self) -> IonResult<Timestamp> {
-        // Each field is validated *before* it is narrowed; a `u32`-to-`u8`/`u16` cast of an
-        // out-of-range value would silently wrap and could produce a field that
-        // `Timestamp::from_fields`/`from_utc_fields` then accepts as valid (e.g. `month: 268`
-        // becomes `12`). `validate_field_ranges` covers the date-time fields and the offset.
+        // The checks run in this order:
+        // 1. `validate_field_ranges` runs before the narrowing casts below, because a
+        //    cast of an out-of-range value wraps into an in-range value (e.g. `month: 268` becomes
+        //    `12`). It is the only check for the hour, minute, second, fractional seconds,
+        //    fractional digit count, and offset.
+        // 2. `is_valid_date` checks the month and day against the calendar. On the UTC-fields
+        //    path it runs on both the UTC date and the shifted date.
+        // 3. The year check runs last. It is the only check for year 0, and the only upper-bound
+        //    check for a year that a shift moved.
         self.validate_field_ranges()?;
+        let year = self.year as u16;
+        let month = self.month as u8;
+        let day = self.day as u8;
+        let hour = self.hour as u8;
+        let minute = self.minute as u8;
+        let second = self.second as u8;
 
-        // If the fields are in UTC, `from_utc_fields` shifts them into local time at the offset;
-        // otherwise they are already local (or the offset is unknown) and taken as-is.
-        if let BuilderOffset::FromUtcFields(offset_minutes) = self.offset {
-            return Timestamp::from_utc_fields(
-                self.precision,
-                offset_minutes as i16,
-                self.year as u16,
-                self.month as u8,
-                self.day as u8,
-                self.hour as u8,
-                self.minute as u8,
-                self.second as u8,
-                self.fractional_digits as u8,
-                self.attoseconds,
-            );
+        if !is_valid_date(year, month, day) {
+            return IonResult::illegal_operation("one or more timestamp fields are out of range");
         }
 
-        Timestamp::from_fields(
-            self.precision,
-            self.offset.minutes().map(|i| i as i16),
-            self.year as u16,
-            self.month as u8,
-            self.day as u8,
-            self.hour as u8,
-            self.minute as u8,
-            self.second as u8,
-            self.fractional_digits as u8,
-            self.attoseconds,
-        )
+        let offset_raw = self
+            .offset
+            .minutes()
+            .map_or(OFFSET_UNKNOWN_SENTINEL, |m| (m as i16 + OFFSET_BIAS) as u16);
+
+        // The date check above must run before the shift: `add_offset_to_utc` calls
+        // `days_in_month`, which requires a month in `1..=12`.
+        let (year, month, day, hour, minute) = match self.offset {
+            BuilderOffset::FromUtcFields(offset_minutes) => {
+                let (year, month, day, hour, minute) =
+                    add_offset_to_utc(year, month, day, hour, minute, offset_minutes as i16);
+                // The offset is within ±1439 minutes, so the shift moves a valid date by at most
+                // one day and yields a valid date. `pack_masked` does not validate the date, so
+                // this check turns a defect in `add_offset_to_utc` into an error.
+                if !is_valid_date(year, month, day) {
+                    return IonResult::illegal_operation(format!(
+                        "shifting by {offset_minutes} minutes produced an invalid date: \
+                         {year:04}-{month:02}-{day:02}"
+                    ));
+                }
+                (year, month, day, hour, minute)
+            }
+            BuilderOffset::Unknown | BuilderOffset::FromLocalFields(_) => {
+                (year, month, day, hour, minute)
+            }
+        };
+
+        if year == 0 || year > MAX_YEAR {
+            return IonResult::illegal_operation(format!(
+                "Timestamp year '{year}' out of range (1-{MAX_YEAR})"
+            ));
+        }
+
+        Ok(Timestamp {
+            packed_fields: Timestamp::pack_masked(
+                self.precision,
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                offset_raw,
+                self.fractional_digits as u8,
+            ),
+            attoseconds: self.attoseconds,
+        })
     }
 }
 
@@ -1208,16 +1129,22 @@ impl TimestampBuilder<HasDay> {
 /// and [`TimestampBuilder::localize_to_offset`], so those two setters are defined once rather than
 /// duplicated across each state's `impl` block.
 ///
-/// The trait is declared `pub` (required: it bounds `pub` methods) but lives in the private `types`
-/// module and is not re-exported, so it is effectively sealed — no type outside the crate can name
-/// it, let alone implement it, and the set of offset-bearing states cannot be extended downstream.
-/// (If the builder is ever exported as nameable public API, add a private supertrait to keep that
-/// sealing explicit once the module no longer hides it.)
-pub trait SupportsOffset {}
+/// This trait is sealed: it cannot be implemented outside of `ion-rs`.
+pub trait SupportsOffset: private::Sealed {}
 impl SupportsOffset for HasHour {}
 impl SupportsOffset for HasMinute {}
 impl SupportsOffset for HasSeconds {}
 impl SupportsOffset for HasFractionalSeconds {}
+
+mod private {
+    use super::{HasFractionalSeconds, HasHour, HasMinute, HasSeconds};
+
+    pub trait Sealed {}
+    impl Sealed for HasHour {}
+    impl Sealed for HasMinute {}
+    impl Sealed for HasSeconds {}
+    impl Sealed for HasFractionalSeconds {}
+}
 
 impl<S: SupportsOffset> TimestampBuilder<S> {
     /// Sets the difference, in minutes, from UTC. A positive value indicates
@@ -1313,7 +1240,7 @@ impl TimestampBuilder<HasSeconds> {
     /// (less-significant) digits are stripped so the stored value stays consistent with the
     /// declared precision. For example, `(123_456_789, 3)` stores `0.123`.
     ///
-    /// A `precision_digits` greater than the supported maximum ([`MAX_FRAC_DIGITS`]) causes
+    /// A `precision_digits` greater than the supported maximum of 18 causes
     /// [`Self::build`] to return an error rather than wrapping.
     pub fn with_nanoseconds_and_precision(
         mut self,
@@ -1334,10 +1261,42 @@ impl TimestampBuilder<HasSeconds> {
         self.change_state()
     }
 
+    /// Sets the fractional seconds to `coefficient * 10^-precision_digits`, with `precision_digits`
+    /// as the declared subsecond precision. For example, `(123, 3)` stores `0.123` and `(1230, 4)`
+    /// stores `0.1230`.
+    ///
+    /// A `coefficient` of `10^precision_digits` or more (a value of one second or more) or a
+    /// `precision_digits` greater than the supported maximum of 18 causes
+    /// [`Self::build`] to return an error. The coefficient is not truncated to fit:
+    /// `(123_456_789, 3)` is an error, whereas
+    /// [`with_nanoseconds_and_precision`](Self::with_nanoseconds_and_precision) truncates the same
+    /// input to `0.123`.
+    pub fn with_fraction_and_precision(
+        mut self,
+        coefficient: u64,
+        precision_digits: u32,
+    ) -> TimestampBuilder<HasFractionalSeconds> {
+        self.attoseconds = match POW10.get(precision_digits as usize) {
+            // `coefficient < 10^precision_digits`, so the product is below `10^18` and is a
+            // multiple of `10^(18 - precision)` (fractional-seconds invariant 5).
+            Some(&limit) if coefficient < limit => {
+                coefficient * POW10[MAX_FRAC_DIGITS as usize - precision_digits as usize]
+            }
+            // One second or more; `build()` rejects the saturated value.
+            Some(_) => u64::MAX,
+            // `build()` rejects the precision, so the payload is unobservable.
+            None => 0,
+        };
+        // Stored verbatim; `build()` rejects a precision greater than the supported maximum.
+        self.fractional_digits = precision_digits;
+
+        self.change_state()
+    }
+
     /// Sets the fractional seconds to `fractional_seconds`, whose scale becomes the declared
     /// subsecond precision.
     ///
-    /// A value outside `[0, 1)` (negative, or `>= 1`) or a precision exceeding [`MAX_FRAC_DIGITS`]
+    /// A value outside `[0, 1)` (negative, or `>= 1`) or a precision greater than 18
     /// causes [`Self::build`] to return an error.
     pub fn with_fractional_seconds(
         mut self,
@@ -1405,12 +1364,16 @@ mod timestamp_tests {
     use std::cmp::Ordering;
     use std::io::Write;
 
-    // `build` validates its `u32`/`i32` fields before narrowing them to `u8`/`u16`/`i16`, on the
-    // `localize_to_offset` (UTC-fields) path just as on the plain path: without pre-narrowing
-    // validation an out-of-range field wraps into a plausible wrong value that `from_utc_fields`
-    // accepts. The UTC-fields path is taken by binary 1.0 known-offset decoding; binary 1.1 uses
-    // `with_offset` + `build` (its short form always has a zero offset, where the two are
-    // equivalent).
+    #[test]
+    fn builder_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TimestampBuilder<HasYear>>();
+        assert_send_sync::<TimestampBuilder<HasFractionalSeconds>>();
+        assert_send_sync::<TimestampBuilder<HasOffset>>();
+    }
+
+    // The `localize_to_offset_*` tests cover the UTC-fields path of `build`, which binary 1.0
+    // known-offset decoding takes.
 
     /// `build`'s own comment cites `month: 268` becoming `12` as the reason it validates before
     /// narrowing; the UTC-fields path must apply that guard too. Each value wraps into an in-range
@@ -1442,10 +1405,41 @@ mod timestamp_tests {
         );
     }
 
+    /// On the UTC-fields path, `build` must apply the calendar check to the UTC fields before the
+    /// shift. Each case passes `validate_field_ranges` and is not a valid UTC date, but shifting it
+    /// would yield a valid local date (or, for month 0, panic in `days_in_month`).
+    #[rstest]
+    // 2001-02-29 UTC (not a leap year) would shift to 2001-03-01T00:01.
+    #[case::non_leap_feb_29(2001, 2, 29, 0, 0, 0, 1)]
+    // 2021-04-31 UTC would roll forward into May.
+    #[case::april_31(2021, 4, 31, 23, 30, 0, 60)]
+    // Day 0 would roll back into the previous month.
+    #[case::day_0(2021, 1, 0, 0, 30, 0, -60)]
+    #[case::month_0(2021, 0, 15, 12, 0, 0, 60)]
+    fn localize_to_offset_rejects_invalid_utc_date(
+        #[case] year: u32,
+        #[case] month: u32,
+        #[case] day: u32,
+        #[case] hour: u32,
+        #[case] minute: u32,
+        #[case] second: u32,
+        #[case] offset_minutes: i32,
+    ) {
+        let built = TimestampBuilder::with_ymd(year, month, day)
+            .with_hms(hour, minute, second)
+            .localize_to_offset(offset_minutes)
+            .build();
+        assert!(
+            built.is_err(),
+            "expected {year}-{month}-{day}T{hour}:{minute}:{second} at offset {offset_minutes} \
+             to be rejected, got `{built:?}`"
+        );
+    }
+
     /// The offset is narrowed `i32 as i16` inside `build`, so out-of-range values must be rejected
     /// before that cast. `MAX_OFFSET_MINUTES + 1` catches the ordinary out-of-range case; `65536`
-    /// is the boundary that survives `as i16` (it wraps to `0`), the one value the downstream
-    /// `from_fields` offset check cannot catch on its own.
+    /// wraps to `0` under `as i16`, a valid offset, so this case fails if the range check moves
+    /// after the cast.
     #[rstest]
     #[case(1440)]
     #[case(-1440)]
@@ -1462,9 +1456,8 @@ mod timestamp_tests {
         );
     }
 
-    /// `from_utc_fields`/`from_fields` never check `attoseconds`, so `validate_field_ranges` is the
-    /// only guard against a subsecond value that outruns one full second (invariant 4). Reachable
-    /// from binary 1.1 short-form subseconds (e.g. the 10-bit millisecond field admits 1000..=1023).
+    /// A subsecond value of one second or more violates invariant 4. Reachable through the public
+    /// API, e.g. `with_milliseconds(1023)`.
     #[test]
     fn localize_to_offset_rejects_over_range_subseconds() {
         let built = TimestampBuilder::with_ymd(2024, 1, 1)
@@ -1519,6 +1512,20 @@ mod timestamp_tests {
     #[case((2021, 6, 15, 12, 30, 45), -1439, (2021, 6, 14, 12, 31, 45))]
     // A negative offset rolls back across a month and year boundary.
     #[case((2021, 1, 1, 0, 30, 0), -60, (2020, 12, 31, 23, 30, 0))]
+    // A positive offset rolls forward past the end of a 30-day month.
+    #[case((2021, 4, 30, 23, 30, 0), 60, (2021, 5, 1, 0, 30, 0))]
+    // Feb 28 of a non-leap year rolls forward to Mar 1.
+    #[case((2021, 2, 28, 23, 30, 0), 60, (2021, 3, 1, 0, 30, 0))]
+    // Feb 28 of a leap year rolls forward to Feb 29.
+    #[case((2020, 2, 28, 23, 30, 0), 60, (2020, 2, 29, 0, 30, 0))]
+    // Mar 1 of a leap year rolls back to Feb 29.
+    #[case((2020, 3, 1, 0, 30, 0), -60, (2020, 2, 29, 23, 30, 0))]
+    // 2100 is not a leap year, so Mar 1 rolls back to Feb 28.
+    #[case((2100, 3, 1, 0, 30, 0), -60, (2100, 2, 28, 23, 30, 0))]
+    // A positive offset rolls forward across a month and year boundary.
+    #[case((2021, 12, 31, 23, 30, 0), 60, (2022, 1, 1, 0, 30, 0))]
+    // UTC year 0 is accepted when the shift moves local time into year 1.
+    #[case((0, 12, 31, 23, 30, 0), 60, (1, 1, 1, 0, 30, 0))]
     fn localize_to_offset_shifts_utc_fields_into_local_time(
         #[case] utc: (u32, u32, u32, u32, u32, u32),
         #[case] offset_minutes: i32,
@@ -1576,7 +1583,7 @@ mod timestamp_tests {
 
     /// A shift can push local time outside the representable range even though the UTC fields and
     /// the offset are each in range — the failure mode unique to the UTC-fields path. `build` must
-    /// surface it as an error (via `from_fields`' post-shift year check), not wrap silently.
+    /// surface it as an error (via its post-shift year check), not wrap silently.
     #[rstest]
     // 9999-12-31T23:59:59 UTC + 1 minute rolls into year 10000.
     #[case(9999, 12, 31, 23, 59, 59, 1)]
@@ -2214,6 +2221,59 @@ mod timestamp_tests {
         assert_eq!(timestamp.nanoseconds(), expected_nanoseconds);
         assert_eq!(timestamp.to_string(), expected_text);
         Ok(())
+    }
+
+    /// `with_fraction_and_precision(c, d)` must build the same timestamp as
+    /// `with_fractional_seconds(Decimal::new(c, -d))`.
+    #[rstest]
+    #[case::no_digits(0, 0)]
+    #[case::zero_with_digits(0, 6)]
+    #[case::millis(123, 3)]
+    #[case::trailing_zero(1230, 4)]
+    #[case::smallest_atto(1, 18)]
+    #[case::largest_atto(999_999_999_999_999_999, 18)]
+    fn with_fraction_and_precision_matches_decimal(
+        #[case] coefficient: u64,
+        #[case] precision_digits: u32,
+    ) -> IonResult<()> {
+        let seconds = TimestampBuilder::with_ymd(2023, 1, 1).with_hms(0, 0, 0);
+        let actual = seconds
+            .clone()
+            .with_fraction_and_precision(coefficient, precision_digits)
+            .localize_to_offset(-300)
+            .build()?;
+        let expected = seconds
+            .with_fractional_seconds(Decimal::new(coefficient, -i64::from(precision_digits)))
+            .localize_to_offset(-300)
+            .build()?;
+        assert!(
+            actual.ion_eq(&expected),
+            "expected `{expected}`, got `{actual}`"
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::one_second_no_digits(1, 0)]
+    #[case::one_second(1_000, 3)]
+    #[case::over_one_second(u64::MAX, 18)]
+    #[case::one_second_max_digits(1_000_000_000_000_000_000, 18)]
+    #[case::excess_digits(123_456_789, 3)]
+    #[case::precision_over_max(0, 19)]
+    #[case::precision_over_max_nonzero(u64::MAX, 19)]
+    #[case::precision_max_u32(0, u32::MAX)]
+    fn with_fraction_and_precision_rejects_out_of_range(
+        #[case] coefficient: u64,
+        #[case] precision_digits: u32,
+    ) {
+        let built = TimestampBuilder::with_ymd(2023, 1, 1)
+            .with_hms(0, 0, 0)
+            .with_fraction_and_precision(coefficient, precision_digits)
+            .build();
+        assert!(
+            built.is_err(),
+            "expected ({coefficient}, {precision_digits}) to be rejected, got `{built:?}`"
+        );
     }
 
     #[test]
@@ -3222,8 +3282,8 @@ mod chrono_interop {
 
         fn from_naive_datetime(date_time: NaiveDateTime) -> Self {
             let attoseconds = nanoseconds_to_attoseconds(date_time.nanosecond());
-            // Pack directly from the fields, bypassing `from_fields` validation. chrono permits
-            // years outside Ion's 1..=9999 range (e.g. year 0), which `from_fields` would reject;
+            // Pack directly from the fields, bypassing builder validation. chrono permits
+            // years outside Ion's 1..=9999 range (e.g. year 0), which `build` would reject;
             // we accept them silently here so this conversion behaves consistently with
             // `from_fixed_offset_datetime`. Making both conversions fallible is tracked in #1035.
             // Both store years outside the 14-bit field modulo 16384, which can yield a date that
@@ -3255,7 +3315,7 @@ mod chrono_interop {
             let attoseconds = nanoseconds_to_attoseconds(local.nanosecond());
             // Pack directly from local fields — chrono guarantees they form a valid date in
             // chrono's calendar, and local year may exceed 9999 (e.g., UTC year 9999 Dec 31
-            // with negative offset). We bypass from_fields validation to avoid panic.
+            // with negative offset). We bypass builder validation to avoid panic.
             // The year is masked as noted in `from_naive_datetime`, with the same caveat.
             let packed = Self::pack_masked(
                 TimestampPrecision::Second,
