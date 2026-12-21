@@ -3,12 +3,19 @@
 use crate::binary::push_prefix;
 use crate::binary::uint::left_aligned_be_bytes;
 use crate::binary::var_int::{VarInt, VARINT_NEGATIVE_ZERO};
-use crate::binary::var_uint::VarUInt;
+use crate::binary::var_uint::{self, VarUInt};
+use crate::binary::IonTypeCode;
 use crate::types::TimestampPrecision;
 use crate::Timestamp;
 
 /// The largest body length that can be written in the type descriptor's `L` field.
 const MAX_INLINE_LENGTH: usize = 13;
+
+/// A type descriptor with the timestamp type code and an `L` field of zero.
+const TYPE_DESCRIPTOR: u8 = IonTypeCode::Timestamp.to_u8() << 4;
+
+/// The `L` field value that means a VarUInt length follows the type descriptor.
+const VAR_UINT_LENGTH: u8 = 0xE;
 
 /// The number of bytes that the stores of a body can reach.
 ///
@@ -52,11 +59,11 @@ pub(crate) fn write_timestamp_value(output: &mut Vec<u8>, timestamp: &Timestamp)
     let body_length = end - MAX_HEADER_LENGTH;
     let start = if body_length <= MAX_INLINE_LENGTH {
         let start = MAX_HEADER_LENGTH - 1;
-        buffer[start] = 0x60 | body_length as u8;
+        buffer[start] = TYPE_DESCRIPTOR | body_length as u8;
         start
     } else {
-        buffer[0] = 0x6E;
-        buffer[1] = 0x80 | body_length as u8;
+        buffer[0] = TYPE_DESCRIPTOR | VAR_UINT_LENGTH;
+        buffer[1] = var_uint::END_FLAG | body_length as u8;
         0
     };
     push_prefix(output, &buffer[start..start + WINDOW_LENGTH], end - start);
@@ -91,15 +98,17 @@ fn encode_body(buffer: &mut [u8; TIMESTAMP_BUFFER_LENGTH], timestamp: &Timestamp
     let offset = match timestamp.offset() {
         // A known offset is in -1439..=2655 minutes (the 12-bit field's range, less the unknown
         // sentinel), so the cast is lossless and the magnitude is within `encode_i14`'s bound.
+        // `types::timestamp` asserts this bound at compile time.
         Some(offset_minutes) => VarInt::encode_i14(offset_minutes as i16),
         None => ([VARINT_NEGATIVE_ZERO, 0], 1),
     };
     put(buffer, &mut position, offset);
     // `utc_fields` limits the year to the 14 bits of the year field, within `encode_u14`'s bound.
+    // `types::timestamp` asserts this bound at compile time.
     put(buffer, &mut position, VarUInt::encode_u14(year));
 
     // Each of these fields is less than 2^7, so its VarUInt is one byte.
-    let mut put_small = |value: u8| put(buffer, &mut position, ([0x80 | value], 1));
+    let mut put_small = |value: u8| put(buffer, &mut position, ([var_uint::END_FLAG | value], 1));
 
     let precision = timestamp.precision();
     if precision > TimestampPrecision::Year {

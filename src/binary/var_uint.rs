@@ -12,7 +12,7 @@ const BITS_PER_ENCODED_BYTE: usize = 7;
 
 const LOWER_7_BITMASK: u8 = 0b0111_1111;
 
-const END_FLAG: u8 = 0b1000_0000;
+pub(crate) const END_FLAG: u8 = 0b1000_0000;
 
 /// Builds a big-endian `VarUInt` byte-array literal from magnitude `m` and the shift amounts of its
 /// leading 7-bit groups (most-significant first). The final group is shift `0` and carries the

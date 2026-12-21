@@ -103,6 +103,16 @@ const OFFSET_BIAS: i16 = 1440;
 /// Stored `offset` value meaning "no offset specified" (Ion's `-00:00`).
 const OFFSET_UNKNOWN_SENTINEL: u16 = 0;
 
+// The binary encoder stores the offset and the fractional digit count with `VarInt::encode_i14`,
+// which requires a magnitude below 2^13, and the year with `VarUInt::encode_u14`, which requires a
+// value below 2^14. Every value these fields can hold must be within those bounds.
+const _: () = {
+    assert!(OFFSET_BIAS - 1 < 1 << 13);
+    assert!(OFFSET_MASK - (OFFSET_BIAS as u64) < 1 << 13);
+    assert!(SUBSECOND_PRECISION_MASK < 1 << 13);
+    assert!(YEAR_MASK < 1 << 14);
+};
+
 // 18 digits = attosecond precision. Exceeds any system clock or commercial
 // atomic clock. Chosen over 19 to align with SI prefixes (multiples of 3)
 // and to leave one bit free in the u64 coefficient for future niche use.
