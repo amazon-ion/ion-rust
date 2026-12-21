@@ -970,15 +970,8 @@ impl<T> TimestampBuilder<T> {
     /// otherwise (no offset, or one set via [`with_offset`](TimestampBuilder::with_offset)) the
     /// fields are taken as-is.
     pub fn build(self) -> IonResult<Timestamp> {
-        // The checks run in this order:
-        // 1. `validate_field_ranges` runs before the narrowing casts below, because a
-        //    cast of an out-of-range value wraps into an in-range value (e.g. `month: 268` becomes
-        //    `12`). It is the only check for the hour, minute, second, fractional seconds,
-        //    fractional digit count, and offset.
-        // 2. `is_valid_date` checks the month and day against the calendar. On the UTC-fields
-        //    path it runs on both the UTC date and the shifted date.
-        // 3. The year check runs last. It is the only check for year 0, and the only upper-bound
-        //    check for a year that a shift moved.
+        // Validate before narrowing: an out-of-range value can wrap into a valid one (e.g.
+        // `month: 268` becomes `12`).
         self.validate_field_ranges()?;
         let year = self.year as u16;
         let month = self.month as u8;
@@ -996,15 +989,14 @@ impl<T> TimestampBuilder<T> {
             .minutes()
             .map_or(OFFSET_UNKNOWN_SENTINEL, |m| (m as i16 + OFFSET_BIAS) as u16);
 
-        // The date check above must run before the shift: `add_offset_to_utc` calls
-        // `days_in_month`, which requires a month in `1..=12`.
+        // `add_offset_to_utc` requires a valid month, so the date check runs before the shift.
         let (year, month, day, hour, minute) = match self.offset {
             BuilderOffset::FromUtcFields(offset_minutes) => {
                 let (year, month, day, hour, minute) =
                     add_offset_to_utc(year, month, day, hour, minute, offset_minutes as i16);
-                // The offset is within ±1439 minutes, so the shift moves a valid date by at most
-                // one day and yields a valid date. `pack_masked` does not validate the date, so
-                // this check turns a defect in `add_offset_to_utc` into an error.
+                // A shift of at most ±1439 minutes keeps a valid date valid. This check turns a
+                // defect in `add_offset_to_utc` into an error, since `pack_masked` does not
+                // validate the date.
                 if !is_valid_date(year, month, day) {
                     return IonResult::illegal_operation(format!(
                         "shifting by {offset_minutes} minutes produced an invalid date: \
@@ -1018,6 +1010,7 @@ impl<T> TimestampBuilder<T> {
             }
         };
 
+        // Runs after the shift, which can move the year out of range.
         if year == 0 || year > MAX_YEAR {
             return IonResult::illegal_operation(format!(
                 "Timestamp year '{year}' out of range (1-{MAX_YEAR})"
