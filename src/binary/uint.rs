@@ -127,6 +127,19 @@ pub(crate) fn minimal_be_bytes(magnitude: u128) -> ([u8; size_of::<u128>()], usi
     (magnitude.to_be_bytes(), start)
 }
 
+/// The minimal big-endian bytes of `magnitude` at the front of an eight-byte array, followed by
+/// zeros, and the number of those bytes. As with [`encode`], zero has no bytes.
+///
+/// A caller can copy all eight bytes and keep only the first `length`.
+#[inline]
+pub(crate) fn left_aligned_be_bytes(magnitude: u64) -> ([u8; size_of::<u64>()], usize) {
+    let length = (u64::BITS - magnitude.leading_zeros()).div_ceil(8);
+    // Zero has `length == 0`, which makes the shift 64. `wrapping_shl` reduces that to a shift of
+    // 0, and the result is still zero.
+    let aligned = magnitude.wrapping_shl(u64::BITS - 8 * length);
+    (aligned.to_be_bytes(), length as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +153,24 @@ mod tests {
     fn minimal_be_bytes_cases(#[case] magnitude: u128, #[case] expected: &[u8]) {
         let (be, start) = minimal_be_bytes(magnitude);
         assert_eq!(&be[start..], expected);
+    }
+
+    #[rstest]
+    #[case::zero(0, &[])]
+    #[case::one_byte_max(0xFF, &[0xFF])]
+    #[case::two_bytes_min(0x100, &[0x01, 0x00])]
+    #[case::three_bytes(0x01_0203, &[0x01, 0x02, 0x03])]
+    #[case::four_bytes(0x0102_0304, &[0x01, 0x02, 0x03, 0x04])]
+    #[case::five_bytes(0x01_0203_0405, &[0x01, 0x02, 0x03, 0x04, 0x05])]
+    #[case::six_bytes(0x0102_0304_0506, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06])]
+    #[case::seven_bytes_max((1 << 56) - 1, &[0xFF; 7])]
+    #[case::eight_bytes_min(1 << 56, &[0x01, 0, 0, 0, 0, 0, 0, 0])]
+    #[case::eight_bytes(0x0102_0304_0506_0708, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])]
+    #[case::u64_max(u64::MAX, &[0xFF; 8])]
+    fn left_aligned_be_bytes_cases(#[case] magnitude: u64, #[case] expected: &[u8]) {
+        let (bytes, length) = left_aligned_be_bytes(magnitude);
+        assert_eq!(&bytes[..length], expected, "{bytes:x?}");
+        assert!(bytes[length..].iter().all(|&b| b == 0), "{bytes:x?}");
     }
 
     const WRITE_ERROR_MESSAGE: &str = "Writing a UInt to the provided sink failed.";

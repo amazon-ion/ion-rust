@@ -1,6 +1,6 @@
 use delegate::delegate;
 use ice_code::ice as cold_path;
-use std::io::Write;
+use std::io::{self, Write};
 
 use crate::constants::v1_0::system_symbol_ids;
 use crate::constants::MAX_READ_WRITE_DEPTH;
@@ -472,6 +472,11 @@ impl<E: Encoding, Output: Write, S: WriterStyle> Writer<E, Output, S> {
     }
 
     /// Writes bytes of previously encoded values to the output stream.
+    ///
+    /// If this returns an error, the bytes that the output stream did not accept stay buffered.
+    /// Until a call to `flush` succeeds, call only `flush`, `close`, or `detach`: writing another
+    /// value first can put a local symbol table in the middle of a value that was partly written.
+    /// A failed `close` drops what is still buffered, and `detach` discards it.
     pub fn flush(&mut self) -> IonResult<()> {
         if self.symbols.num_pending() > 0 {
             self.write_lst_append()?;
@@ -479,14 +484,12 @@ impl<E: Encoding, Output: Write, S: WriterStyle> Writer<E, Output, S> {
         }
 
         self.directive_writer.flush()?;
-        self.output
-            .write_all(self.directive_writer.output().as_slice())?;
-        self.directive_writer.output_mut().clear();
-
         self.data_writer.flush()?;
-        self.output
-            .write_all(self.data_writer.output().as_slice())?;
-        self.data_writer.output_mut().clear();
+        write_all_pair(
+            &mut self.output,
+            self.directive_writer.output_mut(),
+            self.data_writer.output_mut(),
+        )?;
 
         self.output.flush()?;
         Ok(())
@@ -532,6 +535,48 @@ impl<E: Encoding, Output: Write, S: WriterStyle> Writer<E, Output, S> {
 
         lst.close()
     }
+}
+
+/// Writes all of `first` and then all of `second` to `output` with vectored writes, retrying
+/// `Interrupted` errors. Before it returns, with or without an error, every byte that `output`
+/// accepted has been removed from the front of `first` or `second`, so a retry after an error
+/// writes each byte once, provided that nothing is added to either buffer before the retry: bytes
+/// added to `first` after an error inside `second` would be written between the part of `second`
+/// that was written and the rest of it. Makes no write call when both are empty, and passes
+/// `output` no empty buffer ahead of a non-empty one. A vectored write lets an `output` such as
+/// `Vec<u8>` reserve room for both at once.
+fn write_all_pair(
+    output: &mut impl Write,
+    first: &mut Vec<u8>,
+    second: &mut Vec<u8>,
+) -> io::Result<()> {
+    let total = first.len() + second.len();
+    // The number of bytes of `first` followed by `second` that `output` has accepted.
+    let mut written = 0;
+    let result = loop {
+        if written == total {
+            break Ok(());
+        }
+        let result = if written < first.len() {
+            output.write_vectored(&[
+                io::IoSlice::new(&first[written..]),
+                io::IoSlice::new(second),
+            ])
+        } else {
+            output.write_vectored(&[io::IoSlice::new(&second[written - first.len()..])])
+        };
+        match result {
+            Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+            // An `output` that reports more bytes than it was given has taken all of them.
+            Ok(n) => written += n.min(total - written),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => break Err(error),
+        }
+    };
+    let from_first = written.min(first.len());
+    first.drain(..from_first);
+    second.drain(..written - from_first);
+    result
 }
 
 impl<E: Encoding, Output: Write, S: WriterStyle> ContextWriter for Writer<E, Output, S> {
@@ -1620,6 +1665,127 @@ mod tests {
     use rstest::rstest;
     use std::any::type_name;
     use std::io::BufWriter;
+
+    /// A sink that accepts at most `limit` bytes per call, taken across as many of a vectored
+    /// write's buffers as they fill, and fails every other call with `Interrupted`, as `Write`
+    /// allows. If `fail_at` is set, the first call that is not interrupted once the sink holds
+    /// `fail_at` bytes fails with an error that is not `Interrupted`.
+    struct ShortWrites {
+        bytes: Vec<u8>,
+        limit: usize,
+        interrupt_next: bool,
+        fail_at: Option<usize>,
+        num_calls: usize,
+    }
+
+    impl ShortWrites {
+        fn new(limit: usize, fail_at: Option<usize>) -> Self {
+            Self {
+                bytes: Vec::new(),
+                limit,
+                interrupt_next: true,
+                fail_at,
+                num_calls: 0,
+            }
+        }
+    }
+
+    impl std::io::Write for ShortWrites {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.write_vectored(&[std::io::IoSlice::new(buf)])
+        }
+
+        fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+            self.num_calls += 1;
+            let interrupt = self.interrupt_next;
+            self.interrupt_next = !interrupt;
+            if interrupt {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let mut limit = self.limit;
+            if let Some(fail_at) = self.fail_at {
+                if self.bytes.len() == fail_at {
+                    self.fail_at = None;
+                    return Err(std::io::Error::other("injected failure"));
+                }
+                limit = limit.min(fail_at - self.bytes.len());
+            }
+            let start = self.bytes.len();
+            for buf in bufs {
+                let n = buf.len().min(limit - (self.bytes.len() - start));
+                self.bytes.extend_from_slice(&buf[..n]);
+            }
+            Ok(self.bytes.len() - start)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Has user symbols, so the stream has a local symbol table.
+    const WITH_SYMBOL_TABLE: &str = "{foo: [bar, \"a longer string value\"], baz: 1}";
+    /// Has only system symbols, so the stream has no local symbol table.
+    const WITHOUT_SYMBOL_TABLE: &str = "{name: [1, \"a longer string value\"]}";
+
+    fn encode_to_vec(value: &Element) -> IonResult<Vec<u8>> {
+        let mut writer = Writer::new(v1_0::Binary, Vec::new())?;
+        writer.write(value)?;
+        writer.close()
+    }
+
+    /// `flush` writes the local symbol table and the data completely, and exactly once, to a sink
+    /// that takes them a few bytes at a time.
+    #[rstest]
+    fn flush_survives_short_writes(
+        #[values(1, 3, 1000)] limit: usize,
+        #[values(WITH_SYMBOL_TABLE, WITHOUT_SYMBOL_TABLE)] text: &str,
+    ) -> IonResult<()> {
+        let value = Element::read_one(text)?;
+        let expected = encode_to_vec(&value)?;
+        let mut writer = Writer::new(v1_0::Binary, ShortWrites::new(limit, None))?;
+        writer.write(&value)?;
+        let actual = writer.close()?;
+        assert_eq!(actual.bytes, expected);
+        Ok(())
+    }
+
+    /// When the sink fails partway through a `flush`, retrying the `flush` writes the rest, with no
+    /// byte repeated or lost, wherever the failure falls: in the local symbol table, between it
+    /// and the data, or in the data.
+    #[rstest]
+    #[case::whole_buffers(1000)]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    #[case::three_bytes(3)]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    #[case::one_byte(1)]
+    fn flush_retried_after_an_error_writes_each_byte_once(
+        #[case] limit: usize,
+        #[values(WITH_SYMBOL_TABLE, WITHOUT_SYMBOL_TABLE)] text: &str,
+    ) -> IonResult<()> {
+        let value = Element::read_one(text)?;
+        let expected = encode_to_vec(&value)?;
+        // The writer's constructor flushes the IVM.
+        let ivm_len = Writer::new(v1_0::Binary, Vec::new())?.output().len();
+        for fail_at in ivm_len..expected.len() {
+            let mut writer = Writer::new(v1_0::Binary, ShortWrites::new(limit, Some(fail_at)))?;
+            writer.write(&value)?;
+            assert!(writer.flush().is_err(), "fail_at {fail_at}");
+            let actual = writer.close()?;
+            assert_eq!(actual.bytes, expected, "fail_at {fail_at}");
+        }
+        Ok(())
+    }
+
+    /// A `flush` with nothing to write makes no write call.
+    #[test]
+    fn flush_with_nothing_buffered_does_not_write() -> IonResult<()> {
+        let mut writer = Writer::new(v1_0::Binary, ShortWrites::new(1000, None))?;
+        let num_calls = writer.output().num_calls;
+        writer.flush()?;
+        assert_eq!(writer.output().num_calls, num_calls);
+        Ok(())
+    }
 
     /// A binary writer encodes text that a system symbol has with that symbol's SID, so the stream
     /// is the IVM, a local symbol table only if there is user text, and the value.
