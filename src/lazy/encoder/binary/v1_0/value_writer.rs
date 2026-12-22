@@ -3,9 +3,9 @@ use std::mem;
 use ice_code::ice as cold_path;
 
 use crate::binary::decimal::DecimalBinaryEncoder;
-use crate::binary::timestamp::TimestampBinaryEncoder;
-use crate::binary::uint;
-use crate::binary::uint::{minimal_be_bytes, DecodedUInt};
+use crate::binary::push_prefix;
+use crate::binary::timestamp::write_timestamp_value;
+use crate::binary::uint::{left_aligned_be_bytes, minimal_be_bytes, DecodedUInt};
 use crate::binary::var_uint::VarUInt;
 use crate::lazy::encoder::annotation_seq::{AnnotationSeq, AnnotationsVec};
 use crate::lazy::encoder::binary::v1_0::container_writers::{
@@ -105,23 +105,14 @@ impl<'value> BinaryValueWriter_1_0<'value> {
         Ok(())
     }
 
-    pub fn write_i64(mut self, value: i64) -> IonResult<()> {
-        // Get the absolute value of the i64 and store it in a u64.
-        let magnitude: u64 = value.unsigned_abs();
-        let encoded = uint::encode(magnitude);
-        let bytes_to_write = encoded.as_bytes();
-
-        // The encoded length will never be larger than 8 bytes, so it will
-        // always fit in the Int's type descriptor byte.
-        let encoded_length = bytes_to_write.len();
-        let type_descriptor: u8 = if value >= 0 {
-            0x20 | (encoded_length as u8)
-        } else {
-            0x30 | (encoded_length as u8)
-        };
-        self.push_byte(type_descriptor);
-        self.push_bytes(bytes_to_write);
-
+    pub fn write_i64(self, value: i64) -> IonResult<()> {
+        let (magnitude, magnitude_length) = left_aligned_be_bytes(value.unsigned_abs());
+        // The magnitude is at most 8 bytes, so its length always fits in the type descriptor.
+        let type_code: u8 = if value >= 0 { 0x20 } else { 0x30 };
+        let mut encoded = [0u8; 1 + size_of::<u64>()];
+        encoded[0] = type_code | magnitude_length as u8;
+        encoded[1..].copy_from_slice(&magnitude);
+        push_prefix(self.encoding_buffer, &encoded, 1 + magnitude_length);
         Ok(())
     }
 
@@ -191,7 +182,7 @@ impl<'value> BinaryValueWriter_1_0<'value> {
     }
 
     pub fn write_timestamp(self, value: &Timestamp) -> IonResult<()> {
-        let _ = self.encoding_buffer.encode_timestamp_value(value)?;
+        write_timestamp_value(self.encoding_buffer, value);
         Ok(())
     }
 
@@ -410,6 +401,7 @@ mod tests {
     use std::panic::{self, AssertUnwindSafe};
 
     use super::BinaryListWriter_1_0;
+    use crate::binary::timestamp::{encode_timestamp_body, TIMESTAMP_BUFFER_LENGTH};
     use crate::lazy::encoder::annotate::Annotatable;
     use crate::lazy::encoder::binary::v1_0::writer::LazyRawBinaryWriter_1_0;
     use crate::lazy::encoder::value_writer::StructWriter;
@@ -557,6 +549,64 @@ mod tests {
                 Ok(())
             },
             expected_encoding,
+        )
+    }
+
+    /// Pins the bytes that `write_i64` emits at each magnitude length.
+    #[rstest]
+    // Zero has no magnitude bytes.
+    #[case::zero(0, &[0x20])]
+    #[case::one(1, &[0x21, 0x01])]
+    #[case::negative_one(-1, &[0x31, 0x01])]
+    #[case::one_byte_max(0xFF, &[0x21, 0xFF])]
+    #[case::two_bytes_min(0x100, &[0x22, 0x01, 0x00])]
+    #[case::three_bytes_min(0x1_0000, &[0x23, 0x01, 0x00, 0x00])]
+    #[case::four_bytes_min(1 << 24, &[0x24, 0x01, 0x00, 0x00, 0x00])]
+    #[case::five_bytes_min(1 << 32, &[0x25, 0x01, 0x00, 0x00, 0x00, 0x00])]
+    #[case::six_bytes_min(1 << 40, &[0x26, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00])]
+    #[case::negative_four_bytes(-0x0102_0304, &[0x34, 0x01, 0x02, 0x03, 0x04])]
+    #[case::seven_bytes_max((1 << 56) - 1, &[0x27, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])]
+    #[case::eight_bytes_min(1 << 56, &[0x28, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])]
+    #[case::distinct_bytes(0x0102_0304_0506_0708, &[0x28, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])]
+    #[case::max_i64(i64::MAX, &[0x28, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])]
+    #[case::min_i64(i64::MIN, &[0x38, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])]
+    fn write_i64s(#[case] value: i64, #[case] expected_encoding: &[u8]) -> IonResult<()> {
+        encoding_test(
+            |writer: &mut LazyRawBinaryWriter_1_0<&mut Vec<u8>>| {
+                writer.write(value)?;
+                Ok(())
+            },
+            expected_encoding,
+        )
+    }
+
+    /// A timestamp body of up to 13 bytes has its length in the type descriptor. A longer body has
+    /// a VarUInt length after it. Each case checks the header followed by the body.
+    #[rstest]
+    #[case::body_8_y2k_utc("2000-01-01T00:00:00+00:00", &[0x68])]
+    #[case::body_8_seconds_utc("2021-01-08T14:12:36+00:00", &[0x68])]
+    #[case::body_9_seconds_tz("2021-01-08T14:12:36-05:00", &[0x69])]
+    #[case::body_12_millis_tz("2021-01-08T14:12:36.888-05:00", &[0x6C])]
+    // A coefficient whose leading bit is set has a sign byte in front of it.
+    #[case::body_12_sign_byte("2021-06-15T12:30:45.128-05:00", &[0x6C])]
+    #[case::body_13_longest_inline("2021-01-08T14:12:36.888888-05:00", &[0x6D])]
+    #[case::body_14_shortest_var_uint("2021-01-08T14:12:36.888888888-05:00", &[0x6E, 0x8E])]
+    #[case::body_15_sign_byte("2021-06-15T12:30:45.2147483648-05:00", &[0x6E, 0x8F])]
+    #[case::body_18_longest("2021-01-08T14:12:36.999999999999999999-23:59", &[0x6E, 0x92])]
+    fn write_timestamp_header_and_body(
+        #[case] text: &str,
+        #[case] expected_header: &[u8],
+    ) -> IonResult<()> {
+        let timestamp = Element::read_one(text)?.expect_timestamp()?.clone();
+        let mut buffer = [0u8; TIMESTAMP_BUFFER_LENGTH];
+        let body = encode_timestamp_body(&mut buffer, &timestamp);
+        let expected = [expected_header, body].concat();
+        encoding_test(
+            |writer: &mut LazyRawBinaryWriter_1_0<&mut Vec<u8>>| {
+                writer.write(&timestamp)?;
+                Ok(())
+            },
+            &expected,
         )
     }
 

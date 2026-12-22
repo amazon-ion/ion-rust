@@ -12,7 +12,7 @@ const BITS_PER_ENCODED_BYTE: usize = 7;
 
 const LOWER_7_BITMASK: u8 = 0b0111_1111;
 
-const END_FLAG: u8 = 0b1000_0000;
+pub(crate) const END_FLAG: u8 = 0b1000_0000;
 
 /// Builds a big-endian `VarUInt` byte-array literal from magnitude `m` and the shift amounts of its
 /// leading 7-bit groups (most-significant first). The final group is shift `0` and carries the
@@ -58,6 +58,22 @@ impl VarUInt {
             (0, 0) => 1,
             (_, 0) => full_bytes,
             _ => full_bytes + 1,
+        }
+    }
+
+    /// Encodes `value`, which must be less than 2^14, as a one- or two-byte VarUInt at the front
+    /// of a two-byte array. Returns the array and the encoded length.
+    /// In release builds, a larger value loses its high bits.
+    ///
+    /// A caller can store both bytes and advance by the length.
+    #[inline]
+    pub(crate) fn encode_u14(value: u16) -> ([u8; 2], usize) {
+        debug_assert!(value < 1 << 14, "{value} needs more than two VarUInt bytes");
+        if value < 1 << 7 {
+            let [byte] = var_uint!(value);
+            ([byte, 0], 1)
+        } else {
+            (var_uint!(value, 7), 2)
         }
     }
 
@@ -127,11 +143,25 @@ impl VarUInt {
 mod tests {
     use super::{VarUInt, END_FLAG, LOWER_7_BITMASK};
     use crate::result::IonResult;
+    use rstest::rstest;
 
     fn var_uint_encoding_test(value: u64, expected_encoding: &[u8]) -> IonResult<()> {
         let mut buffer = vec![];
         VarUInt::write_u64(&mut buffer, value)?;
         assert_eq!(buffer.as_slice(), expected_encoding);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::zero(0)]
+    #[case::one_byte_max(127)]
+    #[case::two_bytes_min(128)]
+    #[case::two_bytes_max(16383)]
+    fn encode_u14_matches_write_u64(#[case] value: u16) -> IonResult<()> {
+        let (bytes, length) = VarUInt::encode_u14(value);
+        let mut expected = vec![];
+        VarUInt::write_u64(&mut expected, value as u64)?;
+        assert_eq!(&bytes[..length], expected.as_slice(), "{value}");
         Ok(())
     }
 

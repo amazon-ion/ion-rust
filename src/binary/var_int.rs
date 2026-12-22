@@ -11,7 +11,10 @@ type VarIntStorage = i64;
 const LOWER_6_BITMASK: u8 = 0b0011_1111;
 const LOWER_7_BITMASK: u8 = 0b0111_1111;
 
-const VARINT_NEGATIVE_ZERO: u8 = 0xC0;
+pub(crate) const VARINT_NEGATIVE_ZERO: u8 = 0xC0;
+
+/// The sign bit, which is in the first byte of a `VarInt`.
+const VARINT_SIGN: u8 = 0b0100_0000;
 
 const END_FLAG: u8 = 0b1000_0000;
 
@@ -77,11 +80,10 @@ impl VarInt {
     /// five-or-more-byte case is a `cold_path!` fallback (out-of-line, never-inlined).
     #[inline]
     pub fn write_i64<W: Write>(sink: &mut W, value: i64) -> IonResult<usize> {
-        const SIGN: u8 = 0b0100_0000;
         // The absolute value of an i64 can be cast losslessly to a u64.
         let m: u64 = value.unsigned_abs();
         // Sign bit lives in the leftmost byte only.
-        let s: u8 = if value < 0 { SIGN } else { 0 };
+        let s: u8 = if value < 0 { VARINT_SIGN } else { 0 };
         if m < 1 << 6 {
             sink.write_all(&var_int!(m, s))?;
             return Ok(1);
@@ -113,6 +115,24 @@ impl VarInt {
             }
             Ok(n)
         }}
+    }
+
+    /// Encodes `value`, whose magnitude must be less than 2^13, as a one- or two-byte VarInt at
+    /// the front of a two-byte array. Returns the array and the encoded length.
+    /// In release builds, a larger magnitude loses its high bits.
+    ///
+    /// A caller can store both bytes and advance by the length.
+    #[inline]
+    pub(crate) fn encode_i14(value: i16) -> ([u8; 2], usize) {
+        let m = value.unsigned_abs();
+        debug_assert!(m < 1 << 13, "{value} needs more than two VarInt bytes");
+        let s: u8 = if value < 0 { VARINT_SIGN } else { 0 };
+        if m < 1 << 6 {
+            let [byte] = var_int!(m, s);
+            ([byte, 0], 1)
+        } else {
+            (var_int!(m, s, 7), 2)
+        }
     }
 
     /// Encodes a negative zero as an `VarInt` and writes it to the provided `sink`.
@@ -153,11 +173,28 @@ impl VarInt {
 mod tests {
     use super::{VarInt, END_FLAG, LOWER_6_BITMASK, LOWER_7_BITMASK};
     use crate::result::IonResult;
+    use rstest::rstest;
 
     fn var_int_encoding_test(value: i64, expected_encoding: &[u8]) -> IonResult<()> {
         let mut buffer = vec![];
         VarInt::write_i64(&mut buffer, value)?;
         assert_eq!(buffer.as_slice(), expected_encoding);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::zero(0)]
+    #[case::positive_63(63)]
+    #[case::negative_63(-63)]
+    #[case::positive_64(64)]
+    #[case::negative_64(-64)]
+    #[case::positive_8191(8191)]
+    #[case::negative_8191(-8191)]
+    fn encode_i14_matches_write_i64(#[case] value: i16) -> IonResult<()> {
+        let (bytes, length) = VarInt::encode_i14(value);
+        let mut expected = vec![];
+        VarInt::write_i64(&mut expected, value as i64)?;
+        assert_eq!(&bytes[..length], expected.as_slice(), "{value}");
         Ok(())
     }
 
