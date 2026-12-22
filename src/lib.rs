@@ -192,6 +192,11 @@ pub mod decimal {
     //! Types for working with Ion decimal coefficients.
     pub use crate::types::decimal::{Coefficient, Sign};
 }
+pub mod timestamp {
+    //! The [`TimestampBuilder`] returned by [`Timestamp::with_year`](crate::Timestamp::with_year)
+    //! and [`Timestamp::with_ymd`](crate::Timestamp::with_ymd).
+    pub use crate::types::timestamp::TimestampBuilder;
+}
 #[cfg(feature = "experimental-reader-writer")]
 pub use types::SymbolId;
 #[cfg(not(feature = "experimental-reader-writer"))]
