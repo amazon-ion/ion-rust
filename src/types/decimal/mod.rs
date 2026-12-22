@@ -129,7 +129,7 @@ impl Decimal {
     ///
     /// Coefficient magnitudes that fit in 126 bits are stored inline; larger magnitudes are
     /// heap-allocated. This reflects the current in-memory representation, which may change.
-    #[cfg(feature = "experimental")]
+    #[cfg(feature = "experimental-reader-writer")]
     #[inline]
     pub fn is_inline(&self) -> bool {
         self.coefficient.is_inline()
@@ -1156,7 +1156,7 @@ mod decimal_tests {
         assert_eq!(d.cmp(&c), Ordering::Less);
     }
 
-    #[cfg(feature = "experimental")]
+    #[cfg(feature = "experimental-reader-writer")]
     #[rstest]
     #[case::zero(Decimal::ZERO, true)]
     #[case::negative_zero(Decimal::NEGATIVE_ZERO, true)]

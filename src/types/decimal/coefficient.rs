@@ -107,7 +107,7 @@ impl Coefficient {
     ///
     /// Magnitudes that fit in 126 bits are stored inline; larger magnitudes are heap-allocated.
     /// This reflects the current in-memory representation, which may change.
-    #[cfg(feature = "experimental")]
+    #[cfg(feature = "experimental-reader-writer")]
     #[inline]
     pub fn is_inline(&self) -> bool {
         self.repr.is_inline()
@@ -348,7 +348,7 @@ mod coefficient_tests {
         );
     }
 
-    #[cfg(feature = "experimental")]
+    #[cfg(feature = "experimental-reader-writer")]
     #[rstest::rstest]
     #[case::zero(Coefficient::ZERO, true)]
     #[case::negative_zero(Coefficient::NEGATIVE_ZERO, true)]

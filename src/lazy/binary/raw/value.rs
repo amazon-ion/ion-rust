@@ -620,9 +620,11 @@ impl<'top> LazyRawBinaryValue_1_0<'top> {
 
         let (offset, input) = input.read_var_int()?;
         let is_known_offset = !offset.is_negative_zero();
-        let offset_minutes = offset.value() as i32;
+        let offset_minutes = i32::try_from(offset.value())
+            .map_err(|_| IonError::decoding_error("timestamp offset is out of range"))?;
         let (year_var_uint, input) = input.read_var_uint()?;
-        let year = year_var_uint.value() as u32;
+        let year = u32::try_from(year_var_uint.value())
+            .map_err(|_| IonError::decoding_error("timestamp year is out of range"))?;
 
         // Year precision
 
@@ -635,7 +637,8 @@ impl<'top> LazyRawBinaryValue_1_0<'top> {
         // Month precision
 
         let (month_var_uint, input) = input.read_var_uint()?;
-        let month = month_var_uint.value() as u32;
+        let month = u32::try_from(month_var_uint.value())
+            .map_err(|_| IonError::decoding_error("timestamp month is out of range"))?;
         let builder = builder.with_month(month);
         if input.is_empty() {
             let timestamp = builder.build()?;
@@ -645,7 +648,8 @@ impl<'top> LazyRawBinaryValue_1_0<'top> {
         // Day precision
 
         let (day_var_uint, input) = input.read_var_uint()?;
-        let day = day_var_uint.value() as u32;
+        let day = u32::try_from(day_var_uint.value())
+            .map_err(|_| IonError::decoding_error("timestamp day is out of range"))?;
         let builder = builder.with_day(day);
         if input.is_empty() {
             let timestamp = builder.build()?;
@@ -655,12 +659,14 @@ impl<'top> LazyRawBinaryValue_1_0<'top> {
         // Hour-and-minute precision
 
         let (hour_var_uint, input) = input.read_var_uint()?;
-        let hour = hour_var_uint.value() as u32;
+        let hour = u32::try_from(hour_var_uint.value())
+            .map_err(|_| IonError::decoding_error("timestamp hour is out of range"))?;
         if input.is_empty() {
             return IonResult::decoding_error("timestamps with an hour must also specify a minute");
         }
         let (minute_var_uint, input) = input.read_var_uint()?;
-        let minute = minute_var_uint.value() as u32;
+        let minute = u32::try_from(minute_var_uint.value())
+            .map_err(|_| IonError::decoding_error("timestamp minute is out of range"))?;
         let builder = builder.with_hour_and_minute(hour, minute);
         if input.is_empty() {
             let timestamp = if is_known_offset {
@@ -674,7 +680,8 @@ impl<'top> LazyRawBinaryValue_1_0<'top> {
         // Second precision
 
         let (second_var_uint, input) = input.read_var_uint()?;
-        let second = second_var_uint.value() as u32;
+        let second = u32::try_from(second_var_uint.value())
+            .map_err(|_| IonError::decoding_error("timestamp second is out of range"))?;
         let builder = builder.with_second(second);
         if input.is_empty() {
             let timestamp = if is_known_offset {
@@ -697,8 +704,11 @@ impl<'top> LazyRawBinaryValue_1_0<'top> {
             input.read_int(coefficient_size_in_bytes)?
         };
 
-        let builder = builder
-            .with_fractional_seconds(Decimal::new(subsecond_coefficient, subsecond_exponent));
+        // `build()` rejects the `u64::MAX` and `u32::MAX` substitutes for out-of-range values.
+        let builder = builder.with_fraction_and_precision(
+            subsecond_coefficient.value().as_u64().unwrap_or(u64::MAX),
+            u32::try_from(subsecond_exponent.min(0).unsigned_abs()).unwrap_or(u32::MAX),
+        );
         let timestamp = if is_known_offset {
             builder.localize_to_offset(offset_minutes).build()
         } else {
@@ -820,6 +830,7 @@ mod tests {
     use rstest::rstest;
 
     use crate::constants::MAX_READ_WRITE_DEPTH;
+    use crate::ion_data::IonEq;
     use crate::lazy::any_encoding::AnyEncoding;
     use crate::lazy::binary::raw::reader::LazyRawBinaryReader_1_0;
     use crate::lazy::binary::test_utilities::{
@@ -831,11 +842,135 @@ mod tests {
     use crate::read_config::assert_max_read_depth_exceeded;
     use crate::result::IonFailure;
     use crate::{
-        v1_0, Decoder, EncodingContext, IonError, IonInput, IonResult, IonType, IonVersion,
-        LazyValue, Reader, ValueRef,
+        v1_0, Decimal, Decoder, EncodingContext, IonError, IonInput, IonResult, IonType,
+        IonVersion, LazyValue, Reader, Timestamp, ValueRef,
     };
 
     const MAX: usize = MAX_READ_WRITE_DEPTH as usize;
+
+    #[rstest]
+    #[case::offset(
+        "offset",
+        // Encodes 4_294_967_296, which wraps to 0 as an i32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x67, 0x10, 0x00, 0x00, 0x00, 0x80, 0x0F, 0xE5,
+        ],
+    )]
+    #[case::year(
+        "year",
+        // Encodes 4_294_969_317, which wraps to 2021 as a u32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x66, 0xBC, 0x10, 0x00, 0x00, 0x0F, 0xE5,
+        ],
+    )]
+    #[case::month(
+        "month",
+        // Encodes 4_294_967_308, which wraps to 12 as a u32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x68, 0xBC, 0x0F, 0xE5, 0x10, 0x00, 0x00, 0x00, 0x8C,
+        ],
+    )]
+    #[case::day(
+        "day",
+        // Encodes 4_294_967_297, which wraps to 1 as a u32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x69, 0xBC, 0x0F, 0xE5, 0x8C, 0x10, 0x00, 0x00, 0x00,
+            0x81,
+        ],
+    )]
+    #[case::hour(
+        "hour",
+        // Encodes 4_294_967_296, which wraps to 0 as a u32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x6B, 0xBC, 0x0F, 0xE5, 0x8C, 0x81, 0x10, 0x00, 0x00,
+            0x00, 0x80, 0x80,
+        ],
+    )]
+    #[case::minute(
+        "minute",
+        // Encodes 4_294_967_296, which wraps to 0 as a u32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x6B, 0xBC, 0x0F, 0xE5, 0x8C, 0x81, 0x80, 0x10, 0x00,
+            0x00, 0x00, 0x80,
+        ],
+    )]
+    #[case::second(
+        "second",
+        // Encodes 4_294_967_296, which wraps to 0 as a u32.
+        &[
+            0xE0, 0x01, 0x00, 0xEA, 0x6C, 0xBC, 0x0F, 0xE5, 0x8C, 0x81, 0x80, 0x80, 0x10,
+            0x00, 0x00, 0x00, 0x80,
+        ],
+    )]
+    fn rejects_timestamp_fields_that_do_not_fit_target_type(
+        #[case] field_name: &str,
+        #[case] data: &[u8],
+    ) {
+        let error = crate::Element::read_one(data)
+            .expect_err("an oversized timestamp field must not be narrowed by wrapping");
+        let IonError::Decoding(error) = error else {
+            panic!("expected a decoding error, found {error:?}");
+        };
+        if field_name == "offset" || usize::BITS > u32::BITS {
+            let expected_message = format!("timestamp {field_name} is out of range");
+            assert_eq!(error.description(), expected_message);
+        }
+    }
+
+    /// Reads `2023-08-13T10:30:45` UTC with the fractional seconds encoded as `exponent` (a VarInt)
+    /// and `coefficient` (an Int). When `expected` holds a `(coefficient, exponent)` pair, the test
+    /// compares the result with the timestamp built from that pair; when it is `None`, the test
+    /// expects the builder to reject the fraction.
+    #[rstest]
+    #[case::three_digits(&[0xC3], &[0x7B], Some((123, -3)))]
+    #[case::trailing_zero(&[0xC4], &[0x04, 0xCE], Some((1230, -4)))]
+    #[case::eighteen_digits(
+        &[0xD2],
+        &[0x01, 0xB6, 0x9B, 0x4B, 0xA6, 0x30, 0xF3, 0x4E],
+        Some((123_456_789_012_345_678, -18))
+    )]
+    #[case::negative_zero_coefficient(&[0xC3], &[0x80], Some((0, -3)))]
+    #[case::positive_exponent(&[0x81], &[], Some((0, 1)))]
+    #[case::negative_coefficient(&[0xC3], &[0x81], None)]
+    #[case::one_second(&[0xC1], &[0x0A], None)]
+    #[case::nineteen_digits(&[0xD3], &[0x01], None)]
+    // The coefficient is 2^64, so the fraction is about 18.4 seconds.
+    #[case::coefficient_over_u64(&[0xD2], &[0x01, 0, 0, 0, 0, 0, 0, 0, 0], None)]
+    // `1d1` is 10 seconds.
+    #[case::positive_exponent_nonzero(&[0x81], &[0x01], None)]
+    // The exponent is -(2^32 + 3), whose magnitude wraps to 3 under `as u32`.
+    #[case::exponent_beyond_u32(&[0x50, 0x00, 0x00, 0x00, 0x83], &[0x7B], None)]
+    fn reads_timestamp_fraction(
+        #[case] exponent: &[u8],
+        #[case] coefficient: &[u8],
+        #[case] expected: Option<(i64, i64)>,
+    ) -> IonResult<()> {
+        // Offset +00:00, then 2023-08-13T10:30:45 as VarUInts.
+        let mut contents = vec![0x80, 0x0F, 0xE7, 0x88, 0x8D, 0x8A, 0x9E, 0xAD];
+        contents.extend_from_slice(exponent);
+        contents.extend_from_slice(coefficient);
+        let data = [&[0xE0, 0x01, 0x00, 0xEA][..], &binary_value(0x60, contents)].concat();
+        let actual = crate::Element::read_one(data);
+        match expected {
+            Some((coefficient, exponent)) => {
+                let expected = Timestamp::with_ymd(2023, 8, 13)
+                    .with_hms(10, 30, 45)
+                    .with_fractional_seconds(Decimal::new(coefficient, exponent))
+                    .with_offset(0)
+                    .build()?;
+                let actual = actual?.expect_timestamp()?;
+                assert!(
+                    actual.ion_eq(&expected),
+                    "expected `{expected}`, got `{actual}`"
+                );
+            }
+            None => assert!(
+                matches!(actual, Err(IonError::IllegalOperation(_))),
+                "expected an out-of-range fraction error, found {actual:?}"
+            ),
+        }
+        Ok(())
+    }
 
     #[test]
     fn annotations_sequence() -> IonResult<()> {

@@ -111,7 +111,7 @@ impl UInt {
     ///
     /// Magnitudes that fit in 126 bits are stored inline; larger magnitudes are heap-allocated.
     /// This reflects the current in-memory representation, which may change.
-    #[cfg(feature = "experimental")]
+    #[cfg(feature = "experimental-reader-writer")]
     #[inline]
     pub fn is_inline(&self) -> bool {
         self.data.is_inline()
@@ -397,7 +397,7 @@ impl Int {
     ///
     /// Magnitudes that fit in 126 bits are stored inline; larger magnitudes are heap-allocated.
     /// This reflects the current in-memory representation, which may change.
-    #[cfg(feature = "experimental")]
+    #[cfg(feature = "experimental-reader-writer")]
     #[inline]
     pub fn is_inline(&self) -> bool {
         self.data.is_inline()
@@ -1093,7 +1093,7 @@ mod integer_tests {
         assert!(UInt::try_from(Int::from(-1)).is_err());
     }
 
-    #[cfg(feature = "experimental")]
+    #[cfg(feature = "experimental-reader-writer")]
     #[rstest]
     #[case::zero(Int::ZERO, true)]
     #[case::max_inline(Int::from((1i128 << 126) - 1), true)]
@@ -1106,7 +1106,7 @@ mod integer_tests {
         assert_eq!(value.is_inline(), expected);
     }
 
-    #[cfg(feature = "experimental")]
+    #[cfg(feature = "experimental-reader-writer")]
     #[rstest]
     #[case::zero(UInt::ZERO, true)]
     #[case::max_inline(UInt::from((1u128 << 126) - 1), true)]
