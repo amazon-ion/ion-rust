@@ -91,9 +91,11 @@ jobs:
         # them.
         #   types::overflowing_int:: -- 16-byte overflowing integer representation (a union)
         #   element::annotations::   -- one-word annotations representation (a tagged pointer)
+        #   types::symbol::          -- inline symbol text, whose capacity depends on pointer width
         module:
           - "types::overflowing_int::"
           - "element::annotations::"
+          - "types::symbol::"
     permissions:
       checks: write
     steps:
