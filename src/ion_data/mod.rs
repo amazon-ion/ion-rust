@@ -72,6 +72,41 @@ impl<T: IonEq> IonData<T> {
     }
 }
 
+/// Asserts that two values are equivalent according to [`IonData::eq`].
+///
+/// Like [`assert_eq!`], this borrows both operands and prints their debug representations
+/// on failure. An optional format string and arguments supply a custom message.
+///
+/// ```
+/// # use ion_rs::IonResult;
+/// # fn main() -> IonResult<()> {
+/// use ion_rs::{assert_ion_eq, Element};
+///
+/// let expected = Element::read_one("{a: 1, b: nan}")?;
+/// let actual = Element::read_one("{b: nan, a: 1}")?;
+/// assert_ion_eq!(expected, actual);
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(feature = "experimental-tooling-apis")]
+#[macro_export]
+macro_rules! assert_ion_eq {
+    ($left:expr, $right:expr $(,)?) => {
+        $crate::assert_ion_eq!($left, $right, "Ion values are not equivalent")
+    };
+    ($left:expr, $right:expr, $($arg:tt)+) => {
+        match (&$left, &$right) {
+            (left, right) => ::core::assert!(
+                $crate::IonData::eq(left, right),
+                "{}\n  left: {:?}\n right: {:?}",
+                ::core::format_args!($($arg)+),
+                left,
+                right,
+            ),
+        }
+    };
+}
+
 impl<T: IonEq> PartialEq for IonData<T> {
     fn eq(&self, other: &Self) -> bool {
         self.0.ion_eq(&other.0)

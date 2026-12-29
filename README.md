@@ -62,7 +62,8 @@ are complete and well-tested, their APIs are not stable and are subject to chang
 between minor versions of the library.
 
 1. `experimental-reader-writer`, a streaming reader and writer API.
-2. `experimental-tooling-apis`, APIs for accessing the encoding-level details of the stream.
+2. `experimental-tooling-apis`, APIs for accessing the encoding-level details of the stream
+   and the `assert_ion_eq!` macro for comparing Ion values in tests.
 3. `experimental-serde`, a `serde` serializer and deserializer.
 4. `experimental-ion-hash`, an implementation of [Ion Hash][ion-hash-spec].
 
