@@ -267,7 +267,7 @@ impl<T> IonFailure for IonResult<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ApplicationError, IonError, IonFailure};
+    use super::{ApplicationError, IonError, IonFailure, IonResult};
     use crate::position::Position;
     use rstest::rstest;
     use std::error::Error;
@@ -285,18 +285,23 @@ mod tests {
     }
 
     /// `IonError` is returned (inside `IonResult`) from nearly every read/write operation, so its
-    /// size directly inflates the size of `Result<T, IonError>` on hot paths. The largest inline
-    /// variant payloads (`DecodingError`, `IncompleteError`, `ConversionError`) are boxed down to a
-    /// single pointer; the 32-byte bound is currently pinned by the still-inline `Cow<'static, str>`
-    /// payloads of `EncodingError`/`IllegalOperation` (24 bytes + the enum discriminant). This
-    /// guards against a regression that would reintroduce a large inline payload.
+    /// size directly inflates the size of `Result<T, IonError>` on hot paths. Every variant
+    /// payload is at most one pointer wide (`IoError`'s `io::Error` is one pointer on 64-bit
+    /// targets), so `IonError` is a discriminant plus a pointer: 16 bytes on 64-bit targets. At
+    /// that size `IonResult<()>` is returned in two registers. This guards against a regression
+    /// that would reintroduce a large inline payload.
     #[test]
     fn ion_error_stays_small() {
         assert!(
-            size_of::<IonError>() <= 32,
-            "size_of::<IonError>() = {} (expected <= 32); a variant likely gained a large inline \
+            size_of::<IonError>() <= 16,
+            "size_of::<IonError>() = {} (expected <= 16); a variant likely gained a large inline \
              payload — box it as done for position/type-name data",
             size_of::<IonError>()
+        );
+        assert!(
+            size_of::<IonResult<()>>() <= 16,
+            "size_of::<IonResult<()>>() = {} (expected <= 16)",
+            size_of::<IonResult<()>>()
         );
         assert!(
             align_of::<IonError>() <= 8,
@@ -318,6 +323,41 @@ mod tests {
             incomplete.to_string(),
             "ran out of input while reading a value at offset 42"
         );
+    }
+
+    /// The errors that box their message display it unchanged, whether it is static or formatted.
+    #[rstest]
+    #[case::encoding_static(IonError::encoding_error("bad value"), "bad value")]
+    #[case::encoding_formatted(
+        IonError::encoding_error(format!("bad value {}", 7)),
+        "bad value 7"
+    )]
+    #[case::illegal_operation_static(
+        IonError::illegal_operation("step out"),
+        "the user has performed an operation that is not legal in the current state: step out"
+    )]
+    #[case::illegal_operation_formatted(
+        IonError::illegal_operation(format!("step out at depth {}", 0)),
+        "the user has performed an operation that is not legal in the current state: step out at \
+         depth 0"
+    )]
+    fn boxed_message_display_text_is_stable(#[case] error: IonError, #[case] expected: &str) {
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[rstest]
+    #[case::static_message(IonError::illegal_operation("step out"), "step out")]
+    #[case::formatted_message(
+        IonError::illegal_operation(format!("step out at depth {}", 0)),
+        "step out at depth 0"
+    )]
+    fn illegal_operation_returns_its_operation(#[case] error: IonError, #[case] expected: &str) {
+        match error {
+            IonError::IllegalOperation(illegal_operation) => {
+                assert_eq!(illegal_operation.operation(), expected)
+            }
+            other => panic!("expected IonError::IllegalOperation, found {other:?}"),
+        }
     }
 
     #[test]
