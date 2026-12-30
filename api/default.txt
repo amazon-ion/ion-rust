@@ -96,6 +96,7 @@ impl ion_rs::v1_0::Text
 pub fn ion_rs::v1_0::Text::with_format(self, ion_rs::TextFormat) -> ion_rs::WriteConfig<Self>
 impl core::convert::From<ion_rs::v1_0::Text> for ion_rs::WriteConfig<ion_rs::v1_0::Text>
 pub fn ion_rs::WriteConfig<ion_rs::v1_0::Text>::from(ion_rs::v1_0::Text) -> Self
+pub macro ion_rs::assert_ion_eq!
 pub macro ion_rs::ion_list!
 pub macro ion_rs::ion_seq!
 pub macro ion_rs::ion_sexp!

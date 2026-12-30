@@ -24,9 +24,8 @@ pub(crate) use ion_ord::{ion_cmp_bool, ion_cmp_f64, IonDataOrd};
 /// used as the key of a map because they adhere to Rust value semantics—these types cannot implement
 /// [`Eq`] because they include `NaN` as a possible value.
 ///
-/// For use cases that are concerned with preserving the original Ion data, it is necessary to use
-/// Ion value equivalence. Many common use cases, such as writing unit tests for code that produces
-/// Ion, can be handled with [`IonData::eq()`].
+/// Use [`IonData::eq()`] to check whether two values are Ion equivalent. In tests,
+/// [`assert_ion_eq!`](crate::assert_ion_eq) also prints both values on failure.
 ///
 /// For other use cases, such as using Ion data as the key of a map or passing Ion data to an
 /// algorithm that depends on [`Eq`], you can lift values using [`IonData::from()`].
@@ -88,7 +87,6 @@ impl<T: IonEq> IonData<T> {
 /// # Ok(())
 /// # }
 /// ```
-#[cfg(feature = "experimental-tooling-apis")]
 #[macro_export]
 macro_rules! assert_ion_eq {
     ($left:expr, $right:expr $(,)?) => {

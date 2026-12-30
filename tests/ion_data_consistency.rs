@@ -86,7 +86,6 @@ fn check_group<T: Ord + Debug + Hash>(
     }
 }
 
-#[cfg(feature = "experimental-tooling-apis")]
 mod assert_ion_eq {
     use ion_rs::{assert_ion_eq, Element};
 

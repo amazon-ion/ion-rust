@@ -55,6 +55,9 @@ fn main() -> IonResult<()> {
 }
 ```
 
+In tests, use `ion_rs::assert_ion_eq!` to compare values by Ion equivalence. For example, it treats
+two `nan` values as equivalent and distinguishes `0e0` from `-0e0`. No feature flags are required.
+
 ## Experimental features
 
 The `ion_rs` library has a number of features that users can opt into. While the following features
@@ -62,8 +65,7 @@ are complete and well-tested, their APIs are not stable and are subject to chang
 between minor versions of the library.
 
 1. `experimental-reader-writer`, a streaming reader and writer API.
-2. `experimental-tooling-apis`, APIs for accessing the encoding-level details of the stream
-   and the `assert_ion_eq!` macro for comparing Ion values in tests.
+2. `experimental-tooling-apis`, APIs for accessing the encoding-level details of the stream.
 3. `experimental-serde`, a `serde` serializer and deserializer.
 4. `experimental-ion-hash`, an implementation of [Ion Hash][ion-hash-spec].
 
