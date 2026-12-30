@@ -238,7 +238,7 @@ mod symbol_tests {
             Symbol::owned("quux"),
         ];
         // Sort the list to demonstrate that our Ord implementation works.
-        symbols.as_mut_slice().sort();
+        symbols.sort();
         // Equality testing doesn't depend on what kind of Symbol it is, just the text.
         // We can compare the sorted version of the vec above to this one and it will
         // be considered equal.
