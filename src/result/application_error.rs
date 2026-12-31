@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::fmt;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -14,21 +15,33 @@ use thiserror::Error;
 #[derive(Clone, Debug, Error)]
 #[error(transparent)]
 pub struct ApplicationError {
-    // `Arc` rather than `Box` so that `IonError` can remain `Clone`. The newtype hosts the
+    // `Arc` rather than `Box` so that `IonError` can remain `Clone`. `ApplicationError` hosts the
     // identity `PartialEq` below so that `IonError` can derive `PartialEq`.
-    error: Arc<dyn Error + Send + Sync + 'static>,
+    error: Arc<BoxedError>,
+}
+
+/// A thin-pointer holder for the application's error, so that `Arc<BoxedError>` is one word and
+/// `IonError` stays 16 bytes. `Display`, `Debug`, and `source` forward to the wrapped error.
+#[derive(Error)]
+#[error(transparent)]
+struct BoxedError(Box<dyn Error + Send + Sync + 'static>);
+
+impl fmt::Debug for BoxedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
 }
 
 impl ApplicationError {
     pub(crate) fn new(error: Box<dyn Error + Send + Sync + 'static>) -> Self {
         ApplicationError {
-            error: Arc::from(error),
+            error: Arc::new(BoxedError(error)),
         }
     }
 
     /// Returns a reference to the wrapped error if it is of type `E`.
     pub fn downcast_ref<E: Error + 'static>(&self) -> Option<&E> {
-        self.error.downcast_ref::<E>()
+        self.error.0.downcast_ref::<E>()
     }
 }
 

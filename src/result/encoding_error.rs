@@ -6,13 +6,14 @@ use thiserror::Error;
 #[derive(Clone, Debug, Error, PartialEq)]
 #[error("{description}")]
 pub struct EncodingError {
-    description: Cow<'static, str>,
+    // Boxed so that `IonError` stays 16 bytes.
+    description: Box<Cow<'static, str>>,
 }
 
 impl EncodingError {
     pub(crate) fn new(description: impl Into<Cow<'static, str>>) -> Self {
         EncodingError {
-            description: cold_path! { encoding_error => description.into()},
+            description: cold_path! { encoding_error => Box::new(description.into())},
         }
     }
 }
