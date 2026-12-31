@@ -1,11 +1,9 @@
-use std::mem;
-
 use ice_code::ice as cold_path;
 
 use crate::binary::decimal::DecimalBinaryEncoder;
 use crate::binary::push_prefix;
 use crate::binary::timestamp::write_timestamp_value;
-use crate::binary::uint::{left_aligned_be_bytes, minimal_be_bytes, DecodedUInt};
+use crate::binary::uint::{left_aligned_be_bytes, minimal_be_bytes};
 use crate::binary::var_uint::VarUInt;
 use crate::lazy::encoder::annotation_seq::{AnnotationSeq, AnnotationsVec};
 use crate::lazy::encoder::binary::v1_0::container_writers::{
@@ -44,23 +42,24 @@ impl<'value> BinaryValueWriter_1_0<'value> {
         self.encoding_buffer.extend_from_slice(bytes)
     }
 
-    pub fn write_symbol_id(mut self, symbol_id: SymbolId) -> IonResult<()> {
-        const SYMBOL_BUFFER_SIZE: usize = mem::size_of::<u64>();
-        let mut writer = std::io::Cursor::new([0u8; SYMBOL_BUFFER_SIZE]);
-        let encoded_length = DecodedUInt::write_u64(&mut writer, symbol_id as u64)?;
-        let buffer: [u8; SYMBOL_BUFFER_SIZE] = writer.into_inner();
-        let encoded_id: &[u8] = &buffer[..encoded_length];
+    /// Appends a type descriptor with `type_code` and a length of `length`, then the first
+    /// `length` bytes of `magnitude`, as one constant-width store truncated to `1 + length`.
+    #[inline]
+    fn push_header_and_magnitude(
+        &mut self,
+        type_code: u8,
+        (magnitude, length): ([u8; size_of::<u64>()], usize),
+    ) {
+        let mut encoded = [0u8; 1 + size_of::<u64>()];
+        encoded[0] = type_code | length as u8;
+        encoded[1..].copy_from_slice(&magnitude);
+        push_prefix(self.encoding_buffer, &encoded, 1 + length);
+    }
 
-        let type_descriptor: u8;
-        if encoded_length <= MAX_INLINE_LENGTH {
-            type_descriptor = 0x70 | encoded_length as u8;
-            self.push_byte(type_descriptor);
-        } else {
-            type_descriptor = 0x7E;
-            self.push_byte(type_descriptor);
-            VarUInt::write_u64(self.encoding_buffer, encoded_length as u64)?;
-        }
-        self.push_bytes(encoded_id);
+    pub fn write_symbol_id(mut self, symbol_id: SymbolId) -> IonResult<()> {
+        // A symbol ID has at most 8 bytes, so its length always fits in the type descriptor.
+        // Symbol ID 0 has no bytes.
+        self.push_header_and_magnitude(0x70, left_aligned_be_bytes(symbol_id as u64));
         Ok(())
     }
 
@@ -105,24 +104,28 @@ impl<'value> BinaryValueWriter_1_0<'value> {
         Ok(())
     }
 
-    pub fn write_i64(self, value: i64) -> IonResult<()> {
-        let (magnitude, magnitude_length) = left_aligned_be_bytes(value.unsigned_abs());
+    pub fn write_i64(mut self, value: i64) -> IonResult<()> {
         // The magnitude is at most 8 bytes, so its length always fits in the type descriptor.
         let type_code: u8 = if value >= 0 { 0x20 } else { 0x30 };
-        let mut encoded = [0u8; 1 + size_of::<u64>()];
-        encoded[0] = type_code | magnitude_length as u8;
-        encoded[1..].copy_from_slice(&magnitude);
-        push_prefix(self.encoding_buffer, &encoded, 1 + magnitude_length);
+        self.push_header_and_magnitude(type_code, left_aligned_be_bytes(value.unsigned_abs()));
         Ok(())
     }
 
     pub fn write_int(mut self, value: &Int) -> IonResult<()> {
         let type_descriptor: u8 = if value.is_negative() { 0x30 } else { 0x20 };
         match value.as_overflowing_int().magnitude_ref() {
-            Magnitude::Small(small) => {
-                let (be, start) = minimal_be_bytes(small);
-                self.write_int_header_and_bytes(type_descriptor, &be[start..])
-            }
+            Magnitude::Small(small) => match u64::try_from(small) {
+                Ok(small) => {
+                    // Zero is written with one magnitude byte, `0x00`.
+                    let (magnitude, length) = left_aligned_be_bytes(small);
+                    self.push_header_and_magnitude(type_descriptor, (magnitude, length.max(1)));
+                    Ok(())
+                }
+                Err(_) => {
+                    let (be, start) = minimal_be_bytes(small);
+                    self.write_int_header_and_bytes(type_descriptor, &be[start..])
+                }
+            },
             Magnitude::Big(big) => cold_path! {{
                 let be = big.to_bytes_be();
                 self.write_int_header_and_bytes(type_descriptor, &be)
@@ -473,6 +476,11 @@ mod tests {
     // Eight-byte magnitudes.
     #[case::max_i64(Int::from(i64::MAX), &[0x28, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])]
     #[case::min_i64(Int::from(i64::MIN), &[0x38, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])]
+    // The largest magnitude written with the eight-byte store, and the smallest one past it.
+    #[case::max_u64(Int::from(u64::MAX), &[0x28, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])]
+    #[case::negative_max_u64(Int::from(-(u64::MAX as i128)), &[0x38, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])]
+    #[case::two_pow_64(Int::from(1i128 << 64), &[0x29, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])]
+    #[case::distinct_bytes(Int::from(0x0102_0304_0506i64), &[0x26, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06])]
     // 2^96 has a 13-byte magnitude: the largest length that fits in the descriptor's `L` field.
     #[case::thirteen_byte_magnitude(
         Int::from(1i128 << 96),
@@ -574,6 +582,39 @@ mod tests {
         encoding_test(
             |writer: &mut LazyRawBinaryWriter_1_0<&mut Vec<u8>>| {
                 writer.write(value)?;
+                Ok(())
+            },
+            expected_encoding,
+        )
+    }
+
+    /// Pins the bytes that `write_symbol_id` emits at each magnitude length.
+    #[rstest]
+    // Symbol ID 0 has no magnitude bytes.
+    #[case::zero(0, &[0x70])]
+    #[case::one(1, &[0x71, 0x01])]
+    #[case::one_byte_max(0xFF, &[0x71, 0xFF])]
+    #[case::two_bytes_min(0x100, &[0x72, 0x01, 0x00])]
+    #[case::two_bytes_max(0xFFFF, &[0x72, 0xFF, 0xFF])]
+    #[case::three_bytes_min(0x1_0000, &[0x73, 0x01, 0x00, 0x00])]
+    #[case::four_bytes(0x0102_0304, &[0x74, 0x01, 0x02, 0x03, 0x04])]
+    #[case::four_bytes_max(0xFFFF_FFFF, &[0x74, 0xFF, 0xFF, 0xFF, 0xFF])]
+    // `SymbolId` is a `usize`, so the longer magnitudes exist only on 64-bit targets.
+    #[cfg_attr(
+        target_pointer_width = "64",
+        case::five_bytes_min(0x1_0000_0000, &[0x75, 0x01, 0x00, 0x00, 0x00, 0x00])
+    )]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        case::eight_bytes_max(
+            usize::MAX,
+            &[0x78, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        )
+    )]
+    fn write_symbol_ids(#[case] sid: SymbolId, #[case] expected_encoding: &[u8]) -> IonResult<()> {
+        encoding_test(
+            |writer: &mut LazyRawBinaryWriter_1_0<&mut Vec<u8>>| {
+                writer.write(RawSymbolRef::SymbolId(sid))?;
                 Ok(())
             },
             expected_encoding,
