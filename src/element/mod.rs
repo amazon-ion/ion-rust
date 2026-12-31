@@ -42,7 +42,6 @@ use crate::result::{
     ConversionOperationError, ConversionOperationResult, IonTypeExpectation, TypeExpectation,
 };
 use crate::text::text_formatter::display_buffered;
-use crate::types::symbol::SymbolText;
 use crate::types::PrivateOrd;
 use crate::write_config::WriteConfig;
 
@@ -728,10 +727,9 @@ impl Element {
         } = self;
         match value {
             Value::String(text) => Ok(text.to_string()),
-            Value::Symbol(sym) => match sym.text {
-                SymbolText::Shared(shared) => Ok((*shared).to_string()),
-                SymbolText::Owned(owned) => Ok(owned),
-                SymbolText::Unknown => {
+            Value::Symbol(sym) => match sym.text.into_string() {
+                Some(text) => Ok(text),
+                None => {
                     let sym = Self {
                         value: Value::Symbol(Symbol::unknown_text()),
                         annotations,
@@ -739,7 +737,6 @@ impl Element {
                     };
                     Err(ConversionOperationError::new(sym))
                 }
-                SymbolText::Static(static_str) => Ok((*static_str).to_string()),
             },
             _ => {
                 let sym = Self {
@@ -1751,6 +1748,7 @@ mod value_tests {
 
     use crate::element::*;
     use crate::ion_data::IonEq;
+    use crate::types::symbol::SymbolText;
     use crate::types::UInt;
     use crate::{ion_list, ion_sexp, ion_struct, IonType};
 
@@ -1803,6 +1801,18 @@ mod value_tests {
     {
         // assert that both element construction methods create the same element
         assert_eq!(e1.into(), e2.into());
+    }
+
+    /// `try_into_text` returns the text of a symbol value for each way a `Symbol` stores its text.
+    #[rstest]
+    #[case::inline(Symbol::from("foo"), "foo")]
+    #[case::owned(Symbol { text: SymbolText::owned(Box::from("foo")) }, "foo")]
+    #[case::shared(Symbol::shared("foo".into()), "foo")]
+    #[case::static_text(Symbol::static_text("foo"), "foo")]
+    fn symbol_try_into_text(#[case] symbol: Symbol, #[case] expected: &str) -> IonResult<()> {
+        let text = Element::from(symbol).try_into_text()?;
+        assert_eq!(text, expected);
+        Ok(())
     }
 
     #[rstest]
