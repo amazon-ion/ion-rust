@@ -55,6 +55,9 @@ fn main() -> IonResult<()> {
 }
 ```
 
+In tests, use `ion_rs::assert_ion_eq!` to compare values by Ion equivalence. For example, it treats
+two `nan` values as equivalent and distinguishes `0e0` from `-0e0`. No feature flags are required.
+
 ## Experimental features
 
 The `ion_rs` library has a number of features that users can opt into. While the following features

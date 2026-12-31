@@ -85,3 +85,43 @@ fn check_group<T: Ord + Debug + Hash>(
         }
     }
 }
+
+mod assert_ion_eq {
+    use ion_rs::{assert_ion_eq, Element};
+
+    #[test]
+    fn borrows_both_values_and_uses_ion_equivalence() {
+        let a = Element::read_one("{x: nan, y: 1}").unwrap();
+        let b = Element::read_one("{y: 1, x: nan}").unwrap();
+        assert_ion_eq!(a, b,);
+        assert_ion_eq!(a.value(), b.value());
+    }
+
+    #[test]
+    fn only_evaluates_the_message_on_failure() {
+        let mut calls = 0;
+        assert_ion_eq!(Element::from(1), Element::from(1), "call {}", {
+            calls += 1;
+            calls
+        });
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "left: 0e0\n right: -0e0")]
+    fn distinguishes_signed_zero() {
+        assert_ion_eq!(Element::from(0.0), Element::from(-0.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "record 7\n  left: 1\n right: 2")]
+    fn reports_both_values_without_evaluating_them_again() {
+        let mut values = [Element::from(1), Element::from(2)].into_iter();
+        assert_ion_eq!(
+            values.next().unwrap(),
+            values.next().unwrap(),
+            "record {}",
+            7
+        );
+    }
+}

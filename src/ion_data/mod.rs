@@ -24,9 +24,8 @@ pub(crate) use ion_ord::{ion_cmp_bool, ion_cmp_f64, IonDataOrd};
 /// used as the key of a map because they adhere to Rust value semantics—these types cannot implement
 /// [`Eq`] because they include `NaN` as a possible value.
 ///
-/// For use cases that are concerned with preserving the original Ion data, it is necessary to use
-/// Ion value equivalence. Many common use cases, such as writing unit tests for code that produces
-/// Ion, can be handled with [`IonData::eq()`].
+/// Use [`IonData::eq()`] to check whether two values are Ion equivalent. In tests,
+/// [`assert_ion_eq!`](crate::assert_ion_eq) also prints both values on failure.
 ///
 /// For other use cases, such as using Ion data as the key of a map or passing Ion data to an
 /// algorithm that depends on [`Eq`], you can lift values using [`IonData::from()`].
@@ -70,6 +69,40 @@ impl<T: IonEq> IonData<T> {
     pub fn into_inner(self) -> T {
         self.0
     }
+}
+
+/// Asserts that two values are equivalent according to [`IonData::eq`].
+///
+/// Like [`assert_eq!`], this borrows both operands and prints their debug representations
+/// on failure. An optional format string and arguments supply a custom message.
+///
+/// ```
+/// # use ion_rs::IonResult;
+/// # fn main() -> IonResult<()> {
+/// use ion_rs::{assert_ion_eq, Element};
+///
+/// let expected = Element::read_one("{a: 1, b: nan}")?;
+/// let actual = Element::read_one("{b: nan, a: 1}")?;
+/// assert_ion_eq!(expected, actual);
+/// # Ok(())
+/// # }
+/// ```
+#[macro_export]
+macro_rules! assert_ion_eq {
+    ($left:expr, $right:expr $(,)?) => {
+        $crate::assert_ion_eq!($left, $right, "Ion values are not equivalent")
+    };
+    ($left:expr, $right:expr, $($arg:tt)+) => {
+        match (&$left, &$right) {
+            (left, right) => ::core::assert!(
+                $crate::IonData::eq(left, right),
+                "{}\n  left: {:?}\n right: {:?}",
+                ::core::format_args!($($arg)+),
+                left,
+                right,
+            ),
+        }
+    };
 }
 
 impl<T: IonEq> PartialEq for IonData<T> {
